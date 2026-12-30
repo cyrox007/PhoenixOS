@@ -1,5 +1,8 @@
 # Состояние PhoenixOS
 
+## UDP: подтверждён первый срез общего критерия UDP и TCP
+В stacked PR #367 от #366 f83dfebe реализован ограниченный локальный UDP codec/endpoint, точный checksum с IPv4-псевдозаголовком, демультиплексирование порта, reuse ARP и NetworkInterface. [CI/KVM №52849814868](https://github.com/cyrox007/PhoenixOS/actions/runs/52849814868/job/163604335493) на e2bc21e6 подтвердил два двусторонних UDP обмена, отказ плохого checksum и чужого порта, прежние raw/ARP/ICMP, 16 TX/19 RX и возврат 8 DMA-страниц. IOMMU №52849814835 и IVRS №52849814885 успешны; локально Rust 565/565, полный UEFI. **4/11 в stacked-ветке без изменения: TCP ещё не принят**, develop не менялся, физический DMA 15/17. [Контракт](docs/udp.md).
+
 ## IPv4 и ICMPv4: четвёртый критерий 0.4 подтверждён в QEMU
 
 В stacked-ветке PR #366 от точного HEAD `ff4070e9` PR #365 добавлены `no_std` IPv4 без опций/фрагментации, Internet checksum, Echo Request/Reply, неблокирующая передача через существующий ARP и NetworkInterface. Маршрутизация, IP forwarding, транспортные протоколы, физическая сеть, диагностический и DMA-образы не изменены.

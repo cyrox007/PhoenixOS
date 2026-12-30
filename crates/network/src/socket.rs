@@ -1,6 +1,7 @@
 //! Ограниченная системная таблица локальных сокетов над существующими UDP/TCP.
 //! Не POSIX: одна заданная on-link пара, явные порты, nonblocking,
-//! single-use listener, abortive close; никакого маршрута/loopback/heap.
+//! single-use listener, abortive close. Отдельный software-only loopback
+//! для 127.0.0.1 использует те же слоты; без маршрутизации и heap.
 use crate::{
     MacAddress, NetworkDevice, NetworkError, NetworkInterface,
     arp::{Ipv4Address, Resolver},
@@ -11,6 +12,7 @@ use core::num::NonZeroU16;
 pub const CAPACITY: usize = 4;
 pub const MAX_PER_OWNER: usize = 2;
 pub const BUFFER_LEN: usize = 512;
+pub const LOOPBACK_IPV4: [u8; 4] = [127, 0, 0, 1];
 pub type Owner = u64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Handle {
@@ -51,6 +53,9 @@ struct Entry {
     local: Option<NonZeroU16>,
     peer: Option<NonZeroU16>,
     connection: Option<tcp::Connection>,
+    loopback: bool,
+    loop_peer: Option<Handle>,
+    loop_reset: bool,
     rx: [u8; BUFFER_LEN],
     rx_len: Option<usize>,
     eof: bool,
@@ -64,6 +69,9 @@ impl Entry {
             local: None,
             peer: None,
             connection: None,
+            loopback: false,
+            loop_peer: None,
+            loop_reset: false,
             rx: [0; BUFFER_LEN],
             rx_len: None,
             eof: false,
@@ -246,7 +254,7 @@ impl<D: NetworkDevice> Service<D> {
         }
         let mut e = self.slots[i].entry.unwrap();
         if matches!(e.status, Status::Connecting | Status::Connected) {
-            if e.peer != Some(port) {
+            if e.loopback || e.peer != Some(port) {
                 return Err(Error::State);
             }
             self.pump(now)?;
@@ -295,6 +303,147 @@ impl<D: NetworkDevice> Service<D> {
         self.slots[i].entry = Some(e);
         Err(Error::NotReady)
     }
+    /// Явный software-only peer 127.0.0.1. Порт занят в общей bounded
+    /// таблице, не Ethernet namespace. Никаких ARP, pump или DMA в этом пути.
+    pub fn connect_loopback(
+        &mut self,
+        owner: Owner,
+        h: Handle,
+        port: NonZeroU16,
+    ) -> Result<(), Error> {
+        let i = self.index(owner, h)?;
+        let mut e = self.slots[i].entry.unwrap();
+        if e.status == Status::Connected && e.loopback && e.peer == Some(port) {
+            return if e.loop_reset {
+                Err(Error::Reset)
+            } else {
+                Ok(())
+            };
+        }
+        if e.status != Status::Bound {
+            return Err(Error::State);
+        }
+        e.loopback = true;
+        e.peer = Some(port);
+        if e.kind == Kind::Datagram && e.local == Some(port) {
+            // Self datagram: paired with the current exact generation.
+            e.loop_peer = Some(h);
+        } else {
+            let expected = if e.kind == Kind::Datagram {
+                Status::Connected
+            } else {
+                Status::Listening
+            };
+            let peer = self.slots.iter().enumerate().find_map(|(j, slot)| {
+                let p = slot.entry?;
+                (i != j
+                    && p.loopback
+                    && !p.loop_reset
+                    && p.loop_peer.is_none()
+                    && p.kind == e.kind
+                    && p.status == expected
+                    && p.local == Some(port)
+                    && p.peer == e.local)
+                    .then_some(j)
+            });
+            if let Some(j) = peer {
+                e.loop_peer = Some(self.handle(j));
+                self.slots[j].entry.as_mut().unwrap().loop_peer = Some(h);
+            } else if e.kind == Kind::Stream {
+                // No listener: don't consume the bound state; caller may retry.
+                return Err(Error::NotReady);
+            }
+            // First UDP half may exist before its reciprocal endpoint.
+        }
+        e.status = Status::Connected;
+        self.slots[i].entry = Some(e);
+        Ok(())
+    }
+    pub fn listen_loopback(
+        &mut self,
+        owner: Owner,
+        h: Handle,
+        port: NonZeroU16,
+    ) -> Result<(), Error> {
+        let i = self.index(owner, h)?;
+        let e = self.slots[i].entry.as_mut().unwrap();
+        if e.kind != Kind::Stream || e.status != Status::Bound || e.local == Some(port) {
+            return Err(Error::State);
+        }
+        e.loopback = true;
+        e.peer = Some(port);
+        e.status = Status::Listening;
+        Ok(())
+    }
+    /// Resolve only the saved generation and reciprocal pairing. Never look up
+    /// a replacement socket by port after a peer has been released.
+    fn local_peer_index(&self, i: usize) -> Result<usize, Error> {
+        let e = self.slots[i].entry.as_ref().ok_or(Error::BadHandle)?;
+        if !e.loopback {
+            return Err(Error::State);
+        }
+        if e.loop_reset {
+            return Err(Error::Reset);
+        }
+        let h = e.loop_peer.ok_or(Error::NotReady)?;
+        let j = h.slot as usize;
+        let s = self.slots.get(j).ok_or(Error::Reset)?;
+        if s.generation != h.generation {
+            return Err(Error::Reset);
+        }
+        let p = s.entry.as_ref().ok_or(Error::Reset)?;
+        if !p.loopback
+            || p.loop_reset
+            || p.kind != e.kind
+            || p.loop_peer != Some(self.handle(i))
+            || p.peer != e.local
+            || p.local != e.peer
+        {
+            return Err(Error::Reset);
+        }
+        Ok(j)
+    }
+    fn send_loopback(&mut self, i: usize, data: &[u8]) -> Result<usize, Error> {
+        let j = self.local_peer_index(i)?;
+        let p = self.slots[j].entry.as_mut().unwrap();
+        // This profile requires one-shot accept before sending stream data.
+        if p.status != Status::Connected {
+            return Err(Error::NotReady);
+        }
+        if p.kind == Kind::Stream && data.is_empty() {
+            return Ok(0);
+        }
+        if p.rx_len.is_some() {
+            return Err(Error::NotReady);
+        }
+        p.rx[..data.len()].copy_from_slice(data);
+        p.rx_len = Some(data.len());
+        Ok(data.len())
+    }
+    fn unlink_loopback(&mut self, i: usize, e: &Entry) {
+        if !e.loopback {
+            return;
+        }
+        let Some(h) = e.loop_peer else { return };
+        let j = h.slot as usize;
+        if j == i {
+            return;
+        } // a self datagram is being released
+        let this = self.handle(i);
+        if let Some(s) = self.slots.get_mut(j) {
+            if s.generation == h.generation {
+                if let Some(p) = s.entry.as_mut() {
+                    if p.loopback && p.loop_peer == Some(this) {
+                        // Already delivered bytes belong to this exact receiver.
+                        // Retain them until read; subsequent I/O returns Reset.
+                        // The saved peer handle never resolves a replacement.
+                        p.loop_reset = true;
+                    }
+                }
+            }
+        }
+    }
+
     /// Только stream, заранее известны on-link peer и его порт; accept одноразовый.
     pub fn listen(
         &mut self,
@@ -332,6 +481,17 @@ impl<D: NetworkDevice> Service<D> {
         if self.slots[i].generation == u32::MAX - 1 {
             return Err(Error::Capacity);
         }
+        if self.slots[i].entry.unwrap().loopback {
+            let j = self.local_peer_index(i)?;
+            if self.slots[j].entry.unwrap().status != Status::Connected {
+                return Err(Error::NotReady);
+            }
+            self.slots[i].entry.as_mut().unwrap().status = Status::Connected;
+            self.slots[i].generation += 1;
+            let accepted = self.handle(i);
+            self.slots[j].entry.as_mut().unwrap().loop_peer = Some(accepted);
+            return Ok(accepted);
+        }
         self.pump(now)?;
         let e = self.slots[i].entry.as_mut().unwrap();
         match e.connection.as_ref().map(tcp::Connection::state) {
@@ -352,6 +512,9 @@ impl<D: NetworkDevice> Service<D> {
         }
         if self.slots[i].entry.unwrap().status != Status::Connected {
             return Err(Error::State);
+        }
+        if self.slots[i].entry.unwrap().loopback {
+            return self.send_loopback(i, data);
         }
         self.pump(now)?;
         let mut e = self.slots[i].entry.unwrap();
@@ -418,9 +581,14 @@ impl<D: NetworkDevice> Service<D> {
         if self.slots[i].entry.unwrap().status != Status::Connected {
             return Err(Error::State);
         }
-        self.pump(now)?;
+        if !self.slots[i].entry.unwrap().loopback {
+            self.pump(now)?;
+        }
         let e = self.slots[i].entry.as_ref().unwrap();
         let Some(n) = e.rx_len else {
+            if e.loop_reset {
+                return Err(Error::Reset);
+            }
             if e.eof {
                 return Ok(0);
             }
@@ -467,7 +635,9 @@ impl<D: NetworkDevice> Service<D> {
     }
     fn release(&mut self, i: usize, now: u64) {
         if let Some(mut e) = self.slots[i].entry.take() {
-            if let (Ok(ep), Some(c)) = (self.tcp_endpoint(&e), e.connection.as_mut()) {
+            if e.loopback {
+                self.unlink_loopback(i, &e);
+            } else if let (Ok(ep), Some(c)) = (self.tcp_endpoint(&e), e.connection.as_mut()) {
                 // Abortive close: best effort RST; освобождение локальных ресурсов
                 // не зависит от устройства, peer или очереди TX.
                 let _ = c.abort(now, |s| {
@@ -488,6 +658,10 @@ impl<D: NetworkDevice> Service<D> {
     pub fn close(&mut self, owner: Owner, h: Handle, now: u64) -> Result<(), Error> {
         let i = self.index(owner, h)?;
         let mut e = self.slots[i].entry.unwrap();
+        if e.loopback {
+            self.release(i, now);
+            return Ok(());
+        }
         if let (Ok(ep), Some(c)) = (self.tcp_endpoint(&e), e.connection.as_mut()) {
             if let Err(error) = c.abort(now, |s| {
                 Self::tx_tcp(
@@ -561,6 +735,9 @@ impl<D: NetworkDevice> Service<D> {
                                 let Some(mut e) = self.slots[i].entry else {
                                     continue;
                                 };
+                                if e.loopback {
+                                    continue;
+                                }
                                 if !matches!(
                                     e.status,
                                     Status::Connecting | Status::Listening | Status::Connected
@@ -843,6 +1020,173 @@ mod tests {
         s.interface = NetworkInterface::new(dev);
         result
     }
+    #[test]
+    fn loopback_self_datagram_bounds_short_buffer_and_no_device() {
+        let mut s = service();
+        let initial = transmitted(&mut s);
+        let h = s.create(1, Kind::Datagram).unwrap();
+        s.bind(1, h, port(1000)).unwrap();
+        s.connect_loopback(1, h, port(1000)).unwrap();
+        assert_eq!(s.connect(1, h, ip(2), port(1000), 2), Err(Error::State));
+        assert_eq!(s.send(2, h, b"foreign", 2), Err(Error::AccessDenied));
+        assert_eq!(s.send(1, h, &[0; 513], 2), Err(Error::Length));
+        assert_eq!(s.send(1, h, &[0x5a; 512], 2), Ok(512));
+        assert_eq!(s.send(1, h, b"overflow", 2), Err(Error::NotReady));
+        assert_eq!(s.peek(1, h, &mut [0; 511], 2), Err(Error::Length));
+        let mut data = [0; 512];
+        assert_eq!(s.peek(1, h, &mut data, 2), Ok(512));
+        assert_eq!(data, [0x5a; 512]);
+        assert_eq!(s.consume(1, h, 511), Err(Error::Length));
+        assert_eq!(s.consume(1, h, 512), Ok(()));
+        assert_eq!(s.peek(1, h, &mut data, 2), Err(Error::NotReady));
+        assert_eq!(s.send(1, h, &[], 2), Ok(0));
+        assert_eq!(s.peek(1, h, &mut data, 2), Ok(0));
+        assert_eq!(s.consume(1, h, 0), Ok(()));
+        assert_eq!(s.peek(1, h, &mut data, 2), Err(Error::NotReady));
+        s.close(1, h, 2).unwrap();
+        assert_eq!(s.send(1, h, b"stale", 2), Err(Error::BadHandle));
+        assert_eq!(transmitted(&mut s), initial);
+    }
+    #[test]
+    fn loopback_udp_cross_owner_delivery_and_stale_peer_no_redirect() {
+        let mut s = service();
+        let initial = transmitted(&mut s);
+        let a = s.create(1, Kind::Datagram).unwrap();
+        let b = s.create(2, Kind::Datagram).unwrap();
+        s.bind(1, a, port(1000)).unwrap();
+        s.connect_loopback(1, a, port(1001)).unwrap();
+        assert_eq!(s.send(1, a, b"pending", 2), Err(Error::NotReady));
+        s.bind(2, b, port(1001)).unwrap();
+        s.connect_loopback(2, b, port(1000)).unwrap();
+        assert_eq!(s.send(1, a, b"one", 2), Ok(3));
+        assert_eq!(s.send(2, b, b"two", 2), Ok(3));
+        let mut data = [0; 16];
+        assert_eq!(s.peek(1, b, &mut data, 2), Err(Error::AccessDenied));
+        assert_eq!(s.peek(1, a, &mut data, 2), Ok(3));
+        assert_eq!(&data[..3], b"two");
+        s.consume(1, a, 3).unwrap();
+        // Receiver B has already received bytes in its own generation;
+        // cleanup A retains those bytes, then reset is visible.
+        assert_eq!(s.cleanup(1, 2), 1);
+        assert_eq!(s.peek(2, b, &mut data, 2), Ok(3));
+        assert_eq!(&data[..3], b"one");
+        s.consume(2, b, 3).unwrap();
+        assert_eq!(s.peek(2, b, &mut data, 2), Err(Error::Reset));
+        assert_eq!(s.send(2, b, b"stale", 2), Err(Error::Reset));
+        let replacement = s.create(3, Kind::Datagram).unwrap();
+        assert_eq!(replacement.slot, a.slot);
+        assert_ne!(replacement.generation, a.generation);
+        s.bind(3, replacement, port(1000)).unwrap();
+        s.connect_loopback(3, replacement, port(1001)).unwrap();
+        assert_eq!(s.send(3, replacement, b"new", 2), Err(Error::NotReady));
+        assert_eq!(s.send(2, b, b"redirect", 2), Err(Error::Reset));
+        assert_eq!(s.peek(3, replacement, &mut data, 2), Err(Error::NotReady));
+        assert_eq!(s.cleanup(2, 2), 1);
+        assert_eq!(s.cleanup(3, 2), 1);
+        assert_eq!(s.count(), 0);
+        assert_eq!(transmitted(&mut s), initial);
+    }
+    #[test]
+    fn loopback_stream_connect_accept_generation_and_bounded_prefix() {
+        let mut s = service();
+        let initial = transmitted(&mut s);
+        let a = s.create(1, Kind::Stream).unwrap();
+        let b = s.create(2, Kind::Stream).unwrap();
+        s.bind(1, a, port(1000)).unwrap();
+        s.bind(2, b, port(1001)).unwrap();
+        assert_eq!(s.connect_loopback(1, a, port(1001)), Err(Error::NotReady));
+        assert_eq!(s.listen_loopback(2, b, port(1001)), Err(Error::State));
+        s.listen_loopback(2, b, port(1000)).unwrap();
+        assert_eq!(s.accept(2, b, 2), Err(Error::NotReady));
+        s.connect_loopback(1, a, port(1001)).unwrap();
+        assert_eq!(s.send(1, a, b"before", 2), Err(Error::NotReady));
+        assert_eq!(s.accept(1, b, 2), Err(Error::AccessDenied));
+        let c = s.accept(2, b, 2).unwrap();
+        assert_eq!(c.slot, b.slot);
+        assert_ne!(c.generation, b.generation);
+        assert_eq!(s.close(2, b, 2), Err(Error::BadHandle));
+        assert_eq!(s.send(1, a, b"abcdef", 2), Ok(6));
+        assert_eq!(s.send(1, a, b"overflow", 2), Err(Error::NotReady));
+        let mut data = [0; 2];
+        assert_eq!(s.peek(2, c, &mut data, 2), Ok(2));
+        assert_eq!(data, *b"ab");
+        s.consume(2, c, 2).unwrap();
+        assert_eq!(s.peek(2, c, &mut data, 2), Ok(2));
+        assert_eq!(data, *b"cd");
+        s.consume(2, c, 2).unwrap();
+        assert_eq!(s.peek(2, c, &mut data, 2), Ok(2));
+        assert_eq!(data, *b"ef");
+        s.consume(2, c, 2).unwrap();
+        assert_eq!(s.send(2, c, b"ok", 2), Ok(2));
+        assert_eq!(s.peek(1, a, &mut data, 2), Ok(2));
+        assert_eq!(data, *b"ok");
+        s.consume(1, a, 2).unwrap();
+        assert_eq!(s.send(1, a, b"last", 2), Ok(4));
+        s.close(1, a, 2).unwrap();
+        assert_eq!(s.send(2, c, b"x", 2), Err(Error::Reset));
+        assert_eq!(s.peek(2, c, &mut data, 2), Ok(2));
+        assert_eq!(data, *b"la");
+        s.consume(2, c, 2).unwrap();
+        assert_eq!(s.peek(2, c, &mut data, 2), Ok(2));
+        assert_eq!(data, *b"st");
+        s.consume(2, c, 2).unwrap();
+        assert_eq!(s.peek(2, c, &mut data, 2), Err(Error::Reset));
+        assert_eq!(s.close(2, c, 2), Ok(()));
+        assert_eq!(s.count(), 0);
+        assert_eq!(transmitted(&mut s), initial);
+    }
+    #[test]
+    fn loopback_listener_cleanup_and_generation_exhaustion_no_reuse() {
+        let mut s = service();
+        // Simulate the last accept-able generation without forcing actual wrap.
+        s.slots[0].generation = u32::MAX - 1;
+        let listener = s.create(2, Kind::Stream).unwrap();
+        let client = s.create(1, Kind::Stream).unwrap();
+        s.bind(2, listener, port(1001)).unwrap();
+        s.bind(1, client, port(1000)).unwrap();
+        s.listen_loopback(2, listener, port(1000)).unwrap();
+        s.connect_loopback(1, client, port(1001)).unwrap();
+        assert_eq!(s.accept(2, listener, 2), Err(Error::Capacity));
+        assert_eq!(s.send(1, client, b"not accepted", 2), Err(Error::NotReady));
+        assert_eq!(s.cleanup(2, 2), 1);
+        assert_eq!(s.send(1, client, b"stale", 2), Err(Error::Reset));
+        assert_eq!(s.slots[0].generation, u32::MAX);
+        let another = s.create(3, Kind::Stream).unwrap();
+        assert_ne!(another.slot, listener.slot);
+        s.bind(3, another, port(1001)).unwrap();
+        s.listen_loopback(3, another, port(1000)).unwrap();
+        assert_eq!(s.connect_loopback(1, client, port(1001)), Err(Error::Reset));
+        assert_eq!(s.accept(3, another, 2), Err(Error::NotReady));
+        assert_eq!(s.cleanup(1, 2), 1);
+        assert_eq!(s.cleanup(3, 2), 1);
+        assert_eq!(s.count(), 0);
+    }
+    #[test]
+    fn loopback_never_consumes_or_accepts_external_wire_frames() {
+        let mut s = service();
+        let initial = transmitted(&mut s);
+        let h = s.create(1, Kind::Datagram).unwrap();
+        s.bind(1, h, port(1000)).unwrap();
+        s.connect_loopback(1, h, port(1000)).unwrap();
+        inject(&mut s, udp_wire(1000, 1000, b"external"));
+        let mut data = [0; 32];
+        assert_eq!(s.peek(1, h, &mut data, 2), Err(Error::NotReady));
+        assert_eq!(s.send(1, h, b"local", 2), Ok(5));
+        assert_eq!(s.peek(1, h, &mut data, 2), Ok(5));
+        assert_eq!(&data[..5], b"local");
+        s.consume(1, h, 5).unwrap();
+        // The physical frame must still be there until explicitly pumping;
+        // even then it must not reach a loopback port.
+        let dev = core::mem::replace(&mut s.interface, NetworkInterface::new(Device::new()))
+            .into_device();
+        assert!(dev.rx.is_some());
+        s.interface = NetworkInterface::new(dev);
+        s.pump(2).unwrap();
+        assert_eq!(s.peek(1, h, &mut data, 2), Err(Error::NotReady));
+        assert_eq!(s.close(1, h, 2), Ok(()));
+        assert_eq!(transmitted(&mut s), initial);
+    }
+
     #[test]
     fn ownership_generation_quota_bind_and_cleanup() {
         let mut s = service();

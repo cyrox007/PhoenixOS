@@ -1228,13 +1228,25 @@ fn dispatch_socket(request: SyscallRequest) -> SyscallReturn {
             }))
         }
         SYSCALL_SOCKET_CONNECT | SYSCALL_SOCKET_LISTEN => {
-            let Some(ip) = u32::try_from(b)
-                .ok()
-                .and_then(|v| Ipv4Address::new(v.to_be_bytes()).ok())
-            else {
+            let Some(octets) = u32::try_from(b).ok().map(u32::to_be_bytes) else {
                 return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
             };
             let Some(port) = u16::try_from(c).ok().and_then(NonZeroU16::new) else {
+                return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
+            };
+            if octets == socket::LOOPBACK_IPV4 {
+                return socket_result(with_socket_context(|s, _| {
+                    if request.number == SYSCALL_SOCKET_CONNECT {
+                        s.connect_loopback(owner.0, handle, port)
+                    } else {
+                        s.listen_loopback(owner.0, handle, port)
+                    }
+                    .map(|_| 0)
+                }));
+            }
+            // Keep the existing strict on-link unicast type: 127/8 other
+            // than the explicit software endpoint never enters the wire path.
+            let Ok(ip) = Ipv4Address::new(octets) else {
                 return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
             };
             socket_result(with_socket_context(|s, now| {

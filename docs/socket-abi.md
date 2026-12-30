@@ -1,5 +1,7 @@
 # Системный интерфейс сокетов 0.4: локальный native ABI
 
+Ниже контракт исходного on-link профиля #369. Ограниченное последующее расширение 127.0.0.1 описано отдельно в [software loopback](loopback.md); оно не меняет числовой ABI и on-link семантику.
+
 Предшествующие #367/#368 дали ограниченные UDP/TCP над действительным QEMU VirtIO-net; новый срез связывает их с существующими CPL3 SYSCALL/SYSRET, ProcessCapabilitySet, process address space и Rust/C runtime. Это не POSIX и не общий сетевой сервис. Точные on-link IPv4/MAC заданного peer передаёт ядро, без произвольного сетевого доступа/маршрутов, wildcard, loopback, физического железа/SSD или физического DMA. Нет общего сокетного namespace файловой системы, poll/select, неблокирующего connect для произвольной сети, backlog или multithread scheduling.
 
 ## Native calls (ABI v0)

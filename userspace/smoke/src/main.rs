@@ -59,6 +59,40 @@ extern "C" fn program_main(info: *const ProcessStartInfo) -> u64 {
             34
         };
     }
+    if info.environment_count == 0
+        && info.argument_count == 2
+        && vector_entry_matches(info.argument_vector, 0, b"--loop-self")
+    {
+        let Some(cap) = hex_arg(info.argument_vector, 1) else {
+            return 100;
+        };
+        return loopback_self(cap);
+    }
+    if info.environment_count == 0
+        && info.argument_count == 4
+        && vector_entry_matches(info.argument_vector, 0, b"--loop-send")
+    {
+        let (Some(cap), Some(foreign), Some(stream)) = (
+            hex_arg(info.argument_vector, 1),
+            hex_arg(info.argument_vector, 2),
+            hex_arg(info.argument_vector, 3),
+        ) else {
+            return 101;
+        };
+        return loopback_send(cap, foreign, stream);
+    }
+    if info.environment_count == 0
+        && info.argument_count == 3
+        && vector_entry_matches(info.argument_vector, 0, b"--loop-recv")
+    {
+        let (Some(udp), Some(stream)) = (
+            hex_arg(info.argument_vector, 1),
+            hex_arg(info.argument_vector, 2),
+        ) else {
+            return 102;
+        };
+        return loopback_receive(udp, stream);
+    }
     if info.argument_count != 2 || info.environment_count != 1 {
         return FAILURE_START_INFO;
     }
@@ -341,6 +375,239 @@ fn socket_probe(cap: u64, foreign: u64) -> u64 {
     let leaked = some!(rt::socket_create(cap, SOCKET_DATAGRAM), 90);
     some!(rt::socket_bind(leaked, 9500), 91);
     some!(rt::socket_connect(leaked, PEER, 9501), 92);
+    SUCCESS
+}
+
+const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+const AGAIN: u64 = phoenix_syscall_abi::SYSCALL_STATUS_OPERATION_NOT_READY as u64;
+const BAD: u64 = phoenix_syscall_abi::SYSCALL_STATUS_BAD_ARGUMENTS as u64;
+const DENIED: u64 = phoenix_syscall_abi::SYSCALL_STATUS_ACCESS_DENIED as u64;
+const RESET: u64 = phoenix_syscall_abi::SYSCALL_STATUS_CONNECTION_RESET as u64;
+fn status(error: phoenix_user_runtime::SyscallError) -> u64 {
+    error.status()
+}
+macro_rules! require_loop {
+    ($condition:expr,$code:expr) => {
+        if !$condition {
+            return $code;
+        }
+    };
+}
+macro_rules! get_loop {
+    ($value:expr,$code:expr) => {
+        match $value {
+            Ok(value) => value,
+            Err(_) => return $code,
+        }
+    };
+}
+
+fn loopback_self(raw_cap: u64) -> u64 {
+    use phoenix_syscall_abi::{PackedCapabilityHandle, SOCKET_DATAGRAM, SOCKET_STREAM};
+    use phoenix_user_runtime as rt;
+    let cap = PackedCapabilityHandle::from_raw(raw_cap);
+    require_loop!(
+        rt::socket_create(
+            PackedCapabilityHandle::new(u32::MAX, u32::MAX),
+            SOCKET_DATAGRAM
+        )
+        .map_err(status)
+            == Err(DENIED),
+        110
+    );
+    let udp = get_loop!(rt::socket_create(cap, SOCKET_DATAGRAM), 111);
+    require_loop!(rt::socket_bind(udp, 0).map_err(status) == Err(BAD), 112);
+    get_loop!(rt::socket_bind(udp, 9800), 113);
+    require_loop!(
+        rt::socket_connect(udp, [127, 0, 0, 2], 9800).map_err(status) == Err(BAD),
+        114
+    );
+    get_loop!(rt::socket_connect(udp, LOOPBACK, 9800), 115);
+    require_loop!(
+        rt::socket_connect(udp, [192, 0, 2, 2], 9800).map_err(status) == Err(BAD),
+        116
+    );
+    let mut buffer = [0; 512];
+    require_loop!(
+        rt::socket_recv(udp, &mut buffer).map_err(status) == Err(AGAIN),
+        117
+    );
+    require_loop!(
+        rt::socket_send(udp, &[0x5a; 513]).map_err(status) == Err(BAD),
+        118
+    );
+    require_loop!(rt::socket_send(udp, &[0x5a; 512]) == Ok(512), 119);
+    require_loop!(
+        rt::socket_send(udp, b"full").map_err(status) == Err(AGAIN),
+        120
+    );
+    require_loop!(
+        rt::socket_recv(udp, &mut buffer[..511]).map_err(status) == Err(BAD),
+        121
+    );
+    require_loop!(
+        rt::phoenix_socket_recv(udp.raw(), b"readonly".as_ptr() as *mut u8, 16).status == BAD,
+        122
+    );
+    require_loop!(
+        rt::socket_recv(udp, &mut buffer) == Ok(512) && buffer == [0x5a; 512],
+        123
+    );
+    require_loop!(rt::socket_send(udp, &[]) == Ok(0), 124);
+    require_loop!(rt::socket_recv(udp, &mut buffer) == Ok(0), 125);
+    require_loop!(
+        rt::socket_recv(udp, &mut buffer).map_err(status) == Err(AGAIN),
+        126
+    );
+    get_loop!(rt::socket_close(udp), 127);
+    require_loop!(
+        rt::socket_send(udp, b"stale").map_err(status) == Err(BAD),
+        128
+    );
+    get_loop!(rt::console_write(b"loopback userspace self UDP: OK\n"), 129);
+    let client = get_loop!(rt::socket_create(cap, SOCKET_STREAM), 130);
+    let listener = get_loop!(rt::socket_create(cap, SOCKET_STREAM), 131);
+    require_loop!(
+        rt::socket_create(cap, SOCKET_DATAGRAM).map_err(status)
+            == Err(phoenix_syscall_abi::SYSCALL_STATUS_RESOURCE_EXHAUSTED as u64),
+        132
+    );
+    get_loop!(rt::socket_bind(client, 9810), 133);
+    get_loop!(rt::socket_bind(listener, 9811), 134);
+    require_loop!(
+        rt::socket_connect(client, LOOPBACK, 9811).map_err(status) == Err(AGAIN),
+        135
+    );
+    get_loop!(rt::socket_listen(listener, LOOPBACK, 9810), 136);
+    require_loop!(
+        rt::socket_accept(listener).map_err(status) == Err(AGAIN),
+        137
+    );
+    get_loop!(rt::socket_connect(client, LOOPBACK, 9811), 138);
+    require_loop!(
+        rt::socket_send(client, b"before").map_err(status) == Err(AGAIN),
+        139
+    );
+    let child = get_loop!(rt::socket_accept(listener), 140);
+    require_loop!(
+        child != listener && rt::socket_close(listener).map_err(status) == Err(BAD),
+        141
+    );
+    require_loop!(rt::socket_send(client, b"abcdef") == Ok(6), 142);
+    require_loop!(
+        rt::socket_send(client, b"full").map_err(status) == Err(AGAIN),
+        143
+    );
+    require_loop!(
+        rt::socket_recv(child, &mut buffer[..2]) == Ok(2) && &buffer[..2] == b"ab",
+        144
+    );
+    require_loop!(
+        rt::socket_recv(child, &mut buffer[..4]) == Ok(4) && &buffer[..4] == b"cdef",
+        145
+    );
+    require_loop!(rt::socket_send(child, b"back") == Ok(4), 146);
+    require_loop!(
+        rt::socket_recv(client, &mut buffer) == Ok(4) && &buffer[..4] == b"back",
+        147
+    );
+    require_loop!(rt::socket_send(client, b"last") == Ok(4), 148);
+    get_loop!(rt::socket_close(client), 149);
+    require_loop!(
+        rt::socket_send(child, b"reset").map_err(status) == Err(RESET),
+        150
+    );
+    require_loop!(
+        rt::socket_recv(child, &mut buffer) == Ok(4) && &buffer[..4] == b"last",
+        151
+    );
+    require_loop!(
+        rt::socket_recv(child, &mut buffer).map_err(status) == Err(RESET),
+        152
+    );
+    get_loop!(rt::socket_close(child), 153);
+    get_loop!(
+        rt::console_write(b"loopback userspace self stream: OK\n"),
+        154
+    );
+    SUCCESS
+}
+
+fn loopback_send(raw_cap: u64, foreign: u64, stream: u64) -> u64 {
+    use phoenix_syscall_abi::{PackedCapabilityHandle, PackedSocketDescriptor, SOCKET_DATAGRAM};
+    use phoenix_user_runtime as rt;
+    let cap = PackedCapabilityHandle::from_raw(raw_cap);
+    let foreign = PackedSocketDescriptor::from_raw(foreign).unwrap();
+    let stream = PackedSocketDescriptor::from_raw(stream).unwrap();
+    let mut buf = [0; 16];
+    require_loop!(
+        rt::socket_recv(foreign, &mut buf).map_err(status) == Err(DENIED),
+        160
+    );
+    require_loop!(
+        rt::socket_close(foreign).map_err(status) == Err(DENIED),
+        161
+    );
+    let udp = get_loop!(rt::socket_create(cap, SOCKET_DATAGRAM), 162);
+    get_loop!(rt::socket_bind(udp, 9600), 163);
+    get_loop!(rt::socket_connect(udp, LOOPBACK, 9601), 164);
+    require_loop!(rt::socket_send(udp, b"cross-udp") == Ok(9), 165);
+    require_loop!(rt::socket_send(stream, b"cross-stream") == Ok(12), 166);
+    require_loop!(
+        rt::socket_send(udp, b"full").map_err(status) == Err(AGAIN),
+        167
+    );
+    require_loop!(
+        rt::socket_send(stream, b"full").map_err(status) == Err(AGAIN),
+        168
+    );
+    get_loop!(
+        rt::console_write(b"loopback userspace cross owner send: OK\n"),
+        169
+    );
+    // Both descriptors deliberately left for process_exit cleanup.
+    SUCCESS
+}
+
+fn loopback_receive(udp: u64, stream: u64) -> u64 {
+    use phoenix_syscall_abi::PackedSocketDescriptor;
+    use phoenix_user_runtime as rt;
+    let udp = PackedSocketDescriptor::from_raw(udp).unwrap();
+    let stream = PackedSocketDescriptor::from_raw(stream).unwrap();
+    let mut buffer = [0; 16];
+    require_loop!(
+        rt::socket_recv(udp, &mut buffer[..8]).map_err(status) == Err(BAD),
+        170
+    );
+    require_loop!(
+        rt::socket_recv(udp, &mut buffer) == Ok(9) && &buffer[..9] == b"cross-udp",
+        171
+    );
+    require_loop!(
+        rt::socket_recv(udp, &mut buffer).map_err(status) == Err(RESET),
+        172
+    );
+    require_loop!(
+        rt::socket_recv(stream, &mut buffer[..6]) == Ok(6) && &buffer[..6] == b"cross-",
+        173
+    );
+    require_loop!(
+        rt::socket_recv(stream, &mut buffer) == Ok(6) && &buffer[..6] == b"stream",
+        174
+    );
+    require_loop!(
+        rt::socket_recv(stream, &mut buffer).map_err(status) == Err(RESET),
+        175
+    );
+    require_loop!(
+        rt::socket_send(stream, b"reset").map_err(status) == Err(RESET),
+        176
+    );
+    get_loop!(
+        rt::console_write(b"loopback userspace cross owner receive: OK\n"),
+        177
+    );
+    // process_exit closes only these receiver-generation descriptors.
     SUCCESS
 }
 

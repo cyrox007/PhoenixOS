@@ -175,6 +175,37 @@ class ModernProfileTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 QEMU.expect_guest_icmp_reply(host)
 
+    def test_host_udp_exact_checksum_and_negative_frames(self):
+        guest_mac = bytes.fromhex("525400123456")
+        host_mac = bytes.fromhex("020000000002")
+        guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+        request = QEMU.udp_frame(guest_mac, host_mac, guest_ip, host_ip, 0x2401, 9000, 9001, b"phoenix-udp")
+        self.assertEqual(len(request), 60)
+        self.assertEqual(request[14:24], bytes.fromhex("45000027240140004011"))
+        self.assertEqual(QEMU.internet_checksum(request[14:34]), 0)
+        self.assertEqual(QEMU.internet_checksum(guest_ip + host_ip + bytes.fromhex("00110013") + request[34:53]), 0)
+        self.assertEqual(request[53:], bytes(7))
+        host, guest = socket.socketpair()
+        with host, guest:
+            host.settimeout(1)
+            guest.settimeout(1)
+            QEMU.send_net_frame(guest, request)
+            QEMU.exchange_udp_request(host)
+            QEMU.expect_net_frame(guest, QEMU.udp_frame(host_mac, guest_mac, host_ip, guest_ip, 0x4401, 9001, 9000, b"phoenix-udp"), "fixture reply")
+            QEMU.send_udp_request_to_guest(host, "corrupt")
+            self.assertEqual(QEMU.read_exact(guest, 4), struct.pack("!I", 60))
+            invalid = QEMU.read_exact(guest, 60)
+            self.assertNotEqual(QEMU.internet_checksum(host_ip + guest_ip + bytes.fromhex("00110010") + invalid[34:50]), 0)
+            QEMU.send_udp_request_to_guest(host, "wrong-port")
+            QEMU.expect_net_frame(guest, QEMU.udp_frame(host_mac, guest_mac, host_ip, guest_ip, 0x4403, 9001, 9002, b"bad-port"), "fixture wrong port")
+            QEMU.send_udp_request_to_guest(host, "valid")
+            QEMU.expect_net_frame(guest, QEMU.udp_frame(host_mac, guest_mac, host_ip, guest_ip, 0x4404, 9001, 9000, b"host-udp"), "fixture request")
+            QEMU.send_net_frame(guest, QEMU.udp_frame(guest_mac, host_mac, guest_ip, host_ip, 0x2402, 9000, 9001, b"host-udp"))
+            QEMU.expect_guest_udp_reply(host)
+            QEMU.send_net_frame(guest, QEMU.udp_frame(guest_mac, host_mac, guest_ip, host_ip, 0x2402, 9000, 9001, b"bad-data"))
+            with self.assertRaises(RuntimeError):
+                QEMU.expect_guest_udp_reply(host)
+
     def test_pflash_required_for_both_firmware_regions(self):
         missing = list(self.arguments)
         index = next(

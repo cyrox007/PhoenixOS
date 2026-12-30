@@ -388,6 +388,41 @@ def expect_guest_icmp_reply(connection):
     print("ICMP host verified guest reply: OK even_data=10 frames=60 checksum=1", flush=True)
 
 
+def udp_frame(sender_mac, destination_mac, sender_ip, destination_ip, ip_id, source_port, destination_port, data, corrupt=False):
+    length = 8 + len(data)
+    message = struct.pack("!HHHH", source_port, destination_port, length, 0) + data
+    pseudo = sender_ip + destination_ip + struct.pack("!BBH", 0, 17, length)
+    checksum = internet_checksum(pseudo + message) or 0xffff
+    message = message[:6] + struct.pack("!H", checksum) + message[8:]
+    if corrupt:
+        message = message[:-1] + bytes([message[-1] ^ 1])
+    header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + length, ip_id, 0x4000, 64, 17, 0, sender_ip, destination_ip)
+    header = header[:10] + struct.pack("!H", internet_checksum(header)) + header[12:]
+    return (destination_mac + sender_mac + b"\x08\x00" + header + message).ljust(60, b"\x00")
+
+
+def exchange_udp_request(connection):
+    guest, host = bytes.fromhex("525400123456"), bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+    expect_net_frame(connection, udp_frame(guest, host, guest_ip, host_ip, 0x2401, 9000, 9001, b"phoenix-udp"), "UDP request")
+    send_net_frame(connection, udp_frame(host, guest, host_ip, guest_ip, 0x4401, 9001, 9000, b"phoenix-udp"))
+    print("UDP host request/reply: OK odd_data=11 checksum=1", flush=True)
+
+
+def send_udp_request_to_guest(connection, mode):
+    guest, host = bytes.fromhex("525400123456"), bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+    ip_id, port, data = {"corrupt": (0x4402, 9000, b"bad-data"), "wrong-port": (0x4403, 9002, b"bad-port"), "valid": (0x4404, 9000, b"host-udp")}[mode]
+    send_net_frame(connection, udp_frame(host, guest, host_ip, guest_ip, ip_id, 9001, port, data, mode == "corrupt"))
+
+
+def expect_guest_udp_reply(connection):
+    guest, host = bytes.fromhex("525400123456"), bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+    expect_net_frame(connection, udp_frame(guest, host, guest_ip, host_ip, 0x2402, 9000, 9001, b"host-udp"), "UDP reply")
+    print("UDP host verified guest reply: OK even_data=8 checksum=1", flush=True)
+
+
 def main():
     if len(sys.argv) != 5:
         raise SystemExit("Применение: qemu-hotplug.py <образ> <OVMF_CODE> <OVMF_VARS> <журнал>")
@@ -417,6 +452,7 @@ def main():
         net_count = 0
         arp_stage = 0
         icmp_stage = 0
+        udp_stage = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -489,6 +525,31 @@ def main():
                         # записью сокета: точная сверка не позволит принять его.
                         expect_guest_icmp_reply(net_host)
                         icmp_stage = 4
+                    if "virtio udp request ready: OK" in line:
+                        if icmp_stage != 4 or udp_stage != 0:
+                            raise RuntimeError("UDP: неверный порядок запроса")
+                        exchange_udp_request(net_host)
+                        udp_stage = 1
+                    if "virtio udp reply received: OK" in line:
+                        if udp_stage != 1:
+                            raise RuntimeError("UDP: неверный порядок ответа")
+                        send_udp_request_to_guest(net_host, "corrupt")
+                        udp_stage = 2
+                    if "virtio udp invalid dropped: OK" in line:
+                        if udp_stage != 2:
+                            raise RuntimeError("UDP: неверный порядок checksum")
+                        send_udp_request_to_guest(net_host, "wrong-port")
+                        udp_stage = 3
+                    if "virtio udp wrong port ignored: OK" in line:
+                        if udp_stage != 3:
+                            raise RuntimeError("UDP: неверный порядок port")
+                        send_udp_request_to_guest(net_host, "valid")
+                        udp_stage = 4
+                    if "virtio udp reply queued: OK" in line:
+                        if udp_stage != 4:
+                            raise RuntimeError("UDP: преждевременный ответ")
+                        expect_guest_udp_reply(net_host)
+                        udp_stage = 5
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -616,8 +677,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10 or arp_stage != 3 or icmp_stage != 4:
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP и ICMP обмена")
+            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5:
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP и UDP обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

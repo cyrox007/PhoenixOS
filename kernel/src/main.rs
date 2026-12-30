@@ -694,6 +694,103 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         format_args!("virtio icmp reply queued: OK id=4321 seq=2 bytes=10"),
     );
 
+    use phoenix_network::udp;
+    let udp_port = |value| core::num::NonZeroU16::new(value).unwrap();
+    let udp_endpoint = udp::Endpoint::new(local_ip, local_mac, udp_port(9000));
+    let mut udp_scratch = udp::Scratch::new();
+    let mut send_udp = |interface: &mut _, arp: &mut _, request| {
+        for _ in 0..120_000_000_u32 {
+            match udp_endpoint.send(interface, arp, request, 6, &mut udp_scratch) {
+                Ok(udp::SendOutcome::Sent) => return,
+                Err(udp::EndpointError::Network(phoenix_network::NetworkError::WouldBlock)) => {
+                    core::hint::spin_loop()
+                }
+                result => panic!("UDP send: {result:?}"),
+            }
+        }
+        panic!("UDP send timeout");
+    };
+    send_udp(
+        &mut interface,
+        &mut arp,
+        udp::Request {
+            peer: peer_ip,
+            destination_port: udp_port(9001),
+            ip_id: 0x2401,
+            data: b"phoenix-udp",
+        },
+    );
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio udp request ready: OK ports=9000/9001 bytes=11"),
+    );
+    let length = wait_icmp_frame(&mut interface, &mut icmp_frame);
+    let response = udp_endpoint
+        .receive(&icmp_frame[..length])
+        .expect("UDP parse")
+        .expect("UDP reply");
+    assert_eq!((response.peer_ip, response.peer_mac), (peer_ip, peer_mac));
+    assert_eq!(
+        response.datagram,
+        udp::Datagram {
+            source_port: 9001,
+            destination_port: udp_port(9000),
+            data: b"phoenix-udp"
+        }
+    );
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio udp reply received: OK checksum=1 bytes=11"),
+    );
+    let length = wait_icmp_frame(&mut interface, &mut icmp_frame);
+    assert_eq!(
+        udp_endpoint.receive(&icmp_frame[..length]),
+        Err(udp::EndpointError::Udp(udp::UdpError::Checksum))
+    );
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio udp invalid dropped: OK checksum=1"),
+    );
+    let length = wait_icmp_frame(&mut interface, &mut icmp_frame);
+    assert_eq!(udp_endpoint.receive(&icmp_frame[..length]), Ok(None));
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio udp wrong port ignored: OK"),
+    );
+    let length = wait_icmp_frame(&mut interface, &mut icmp_frame);
+    let request = udp_endpoint
+        .receive(&icmp_frame[..length])
+        .expect("UDP parse")
+        .expect("UDP request");
+    assert_eq!((request.peer_ip, request.peer_mac), (peer_ip, peer_mac));
+    assert_eq!(
+        request.datagram,
+        udp::Datagram {
+            source_port: 9001,
+            destination_port: udp_port(9000),
+            data: b"host-udp"
+        }
+    );
+    send_udp(
+        &mut interface,
+        &mut arp,
+        udp::Request {
+            peer: request.peer_ip,
+            destination_port: udp_port(request.datagram.source_port),
+            ip_id: 0x2402,
+            data: request.datagram.data,
+        },
+    );
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio udp reply queued: OK bytes=8"),
+    );
+
     let mut active_net = interface.into_device();
     let mut completed = false;
     for _ in 0..120_000_000_u32 {
@@ -715,7 +812,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         "INFO",
         format_args!(
-            "virtio net shutdown: OK pages={returned} tx=14 rx=15 wrap=1 arp=2 icmp=2 invalid_rx=1"
+            "virtio net shutdown: OK pages={returned} tx=16 rx=19 wrap=1 arp=2 icmp=2 udp=2 invalid_rx=2 wrong_port=1"
         ),
     );
 

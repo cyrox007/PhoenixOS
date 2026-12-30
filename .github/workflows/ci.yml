@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, develop]
   pull_request:
-    branches: [main, develop, feat/virtio-net-qemu-0-4, feat/ethernet-arp-0-4]
+    branches: [main, develop, feat/virtio-net-qemu-0-4, feat/ethernet-arp-0-4, feat/ipv4-icmpv4-0-4]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}

@@ -985,10 +985,29 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Err(_) => panic!("socket service binding"),
     };
     socket_abi_self_test(&mut socket_service, physical_memory_offset, &mut frames);
-    let mut active_net = match socket_service.into_device() {
+    let active_net = match socket_service.into_device() {
         Ok(device) => device,
         Err(_) => panic!("socket service still owns descriptors"),
     };
+    // Keep adapter live until host has independently proven that owner cleanup
+    // generated no extra bytes. A socket EOF at device reset is not a frame.
+    let mut interface = phoenix_network::NetworkInterface::new(active_net);
+    let gate_len = wait_icmp_frame(&mut interface, &mut icmp_frame);
+    assert_eq!(gate_len, 60);
+    assert_eq!(
+        &icmp_frame[..14],
+        &[
+            0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5
+        ]
+    );
+    assert_eq!(&icmp_frame[14..24], b"socket-end");
+    assert!(icmp_frame[24..60].iter().all(|b| *b == 0));
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("socket final quiet gate: OK"),
+    );
+    let mut active_net = interface.into_device();
     let mut completed = false;
     for _ in 0..120_000_000_u32 {
         if active_net
@@ -1009,7 +1028,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         "INFO",
         format_args!(
-            "virtio net shutdown: OK pages={returned} tx=37 rx=37 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 invalid_rx=3 wrong_port=1"
+            "virtio net shutdown: OK pages={returned} tx=37 rx=38 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 invalid_rx=3 wrong_port=1"
         ),
     );
 

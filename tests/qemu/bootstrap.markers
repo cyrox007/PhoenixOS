@@ -42,7 +42,8 @@ socket userspace passive listening: OK
 socket userspace passive accepted: OK
 socket user process exit cleanup: OK
 socket CPL3 owner isolation cleanup: OK
-virtio net shutdown: OK pages=8 tx=37 rx=37 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 invalid_rx=3 wrong_port=1
+socket final quiet gate: OK
+virtio net shutdown: OK pages=8 tx=37 rx=38 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 invalid_rx=3 wrong_port=1
 reference edu driver: OK
 reference edu irq dma: OK
 graphics profile discovery: OK profile=virtio-gpu vendor=1af4 id=1050

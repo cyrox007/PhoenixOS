@@ -241,6 +241,8 @@ class ModernProfileTests(unittest.TestCase):
         guest_ip, host_ip = bytes([192,0,2,1]), bytes([192,0,2,2])
         self.assertEqual(QEMU.socket_gate()[:14],guest_mac+host_mac+bytes.fromhex("88b5"))
         self.assertEqual(len(QEMU.socket_gate()),60)
+        self.assertEqual(QEMU.socket_end_gate()[14:24],b"socket-end")
+        self.assertEqual(len(QEMU.socket_end_gate()),60)
         def tcp(to_host, ipid, seq, ack, flags, data=b"", ports=(9300,9301)):
             return QEMU.tcp_frame(to_host,ipid,seq,ack,flags,data,ports=ports)
         txs={
@@ -268,7 +270,11 @@ class ModernProfileTests(unittest.TestCase):
             self.assertEqual(sum(map(len,txs.values())),10)
             self.assertEqual(sum(map(len,rxs.values())),5)
             QEMU.send_net_frame(guest,txs[0][0])
-            with self.assertRaises(RuntimeError):QEMU.exchange_socket_stage(host,8)
+            with self.assertRaisesRegex(RuntimeError,"неожиданный TX.*prefix="):QEMU.exchange_socket_stage(host,8)
+        host,guest=socket.socketpair()
+        with host:
+            guest.close()
+            with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):QEMU.exchange_socket_stage(host,8)
 
     def test_pflash_required_for_both_firmware_regions(self):
         missing = list(self.arguments)

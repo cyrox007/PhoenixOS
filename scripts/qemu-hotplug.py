@@ -477,6 +477,9 @@ def exchange_tcp_stage(connection, stage):
 def socket_gate():
     return (bytes.fromhex("52540012345602000000000288b5") + b"socket-gate").ljust(60,b"\x00")
 
+def socket_end_gate():
+    return (bytes.fromhex("52540012345602000000000288b5") + b"socket-end").ljust(60,b"\x00")
+
 
 SOCKET_MARKERS = [
     "socket userspace udp sent: OK",
@@ -522,7 +525,10 @@ def exchange_socket_stage(connection, stage):
     elif stage==8:
         import select
         if select.select([connection],[],[],0.1)[0]:
-            raise RuntimeError("socket: неожиданный TX после cleanup")
+            sample=connection.recv(4,socket.MSG_PEEK)
+            if not sample:
+                raise RuntimeError("socket: netdev EOF до разрешения финального gate")
+            raise RuntimeError(f"socket: неожиданный TX после cleanup, prefix={sample.hex()}")
     print(f"socket host stage: OK stage={stage+1}",flush=True)
 
 
@@ -667,6 +673,8 @@ def main():
                             raise RuntimeError("socket: нарушение порядка этапов")
                         exchange_socket_stage(net_host,socket_stage)
                         socket_stage+=1
+                        if socket_stage==len(SOCKET_MARKERS):
+                            send_net_frame(net_host,socket_end_gate())
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,

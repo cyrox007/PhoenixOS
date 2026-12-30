@@ -199,7 +199,7 @@ pub struct ProbeResult {
 
 /// Код запуска никогда не вызывается на физической машине.
 /// Гипервизор проверяется дополнительно к изолированному сценарию CI.
-fn is_qemu() -> bool {
+pub(crate) fn is_qemu() -> bool {
     if __cpuid(1).ecx & (1 << 31) == 0 {
         return false;
     }

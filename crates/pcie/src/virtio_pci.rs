@@ -6,6 +6,7 @@
 use crate::graphics::{VIRTIO_GPU_DEVICE_ID, VIRTIO_VENDOR_ID};
 use crate::{ConfigAccess, PcieFunction};
 
+pub const VIRTIO_NET_DEVICE_ID: u16 = 0x1041;
 pub const COMMON_CFG: u8 = 1;
 pub const NOTIFY_CFG: u8 = 2;
 pub const DEVICE_CFG: u8 = 4;
@@ -81,9 +82,38 @@ pub fn discover<A: ConfigAccess>(
     access: &A,
     function: PcieFunction,
 ) -> Result<VirtioPciLayout, VirtioPciError> {
+    discover_device(access, function, VIRTIO_GPU_DEVICE_ID, 0x03, 16)
+}
+
+/// Допускается только современный QEMU VirtIO-net, не legacy Ethernet.
+pub fn is_modern_net(function: PcieFunction) -> bool {
+    function.vendor_id == VIRTIO_VENDOR_ID
+        && function.device_id == VIRTIO_NET_DEVICE_ID
+        && function.class_code == 0x02
+        && function.subclass == 0
+        && function.header_type & 0x7f == 0
+}
+
+pub fn discover_net<A: ConfigAccess>(
+    access: &A,
+    function: PcieFunction,
+) -> Result<VirtioPciLayout, VirtioPciError> {
+    if !is_modern_net(function) {
+        return Err(VirtioPciError::UnsupportedDevice);
+    }
+    discover_device(access, function, VIRTIO_NET_DEVICE_ID, 0x02, 6)
+}
+
+fn discover_device<A: ConfigAccess>(
+    access: &A,
+    function: PcieFunction,
+    device_id: u16,
+    class: u8,
+    device_length: u32,
+) -> Result<VirtioPciLayout, VirtioPciError> {
     if function.vendor_id != VIRTIO_VENDOR_ID
-        || function.device_id != VIRTIO_GPU_DEVICE_ID
-        || function.class_code != 0x03
+        || function.device_id != device_id
+        || function.class_code != class
         || function.header_type & 0x7f != 0
     {
         return Err(VirtioPciError::UnsupportedDevice);
@@ -155,8 +185,23 @@ pub fn discover<A: ConfigAccess>(
     if common.bar != notify.bar || common.bar != device.bar {
         return Err(VirtioPciError::IncompatibleRegions);
     }
-    if !valid_region(common, 56) || !valid_region(notify, 2) || !valid_region(device, 16) {
+    if !valid_region(common, 56) || !valid_region(notify, 2) || !valid_region(device, device_length)
+    {
         return Err(VirtioPciError::InvalidCapability);
+    }
+
+    let overlap = |a: VirtioRegion, b: VirtioRegion| {
+        u64::from(a.offset) < u64::from(b.offset) + u64::from(b.length)
+            && u64::from(b.offset) < u64::from(a.offset) + u64::from(a.length)
+    };
+    if common.offset % 4 != 0
+        || notify.offset % 2 != 0
+        || multiplier % 2 != 0
+        || overlap(common, notify)
+        || overlap(common, device)
+        || overlap(notify, device)
+    {
+        return Err(VirtioPciError::IncompatibleRegions);
     }
 
     let bar_addr = function
@@ -277,6 +322,37 @@ mod tests {
         config.data[0xc4 / 4] = 0;
         assert_eq!(
             discover(&config, gpu()),
+            Err(VirtioPciError::IncompatibleRegions)
+        );
+    }
+
+    #[test]
+    fn network_accepts_only_modern_ethernet_and_six_byte_config() {
+        let mut config = setup();
+        let mut net = gpu();
+        net.device_id = VIRTIO_NET_DEVICE_ID;
+        net.class_code = 0x02;
+        config.data[0xcc / 4] = 6;
+        assert_eq!(discover_net(&config, net).unwrap().device.length, 6);
+        assert_eq!(
+            discover(&config, net),
+            Err(VirtioPciError::UnsupportedDevice)
+        );
+        net.device_id = 0x1000;
+        assert_eq!(
+            discover_net(&config, net),
+            Err(VirtioPciError::UnsupportedDevice)
+        );
+        net.device_id = VIRTIO_NET_DEVICE_ID;
+        config.data[0xcc / 4] = 5;
+        assert_eq!(
+            discover_net(&config, net),
+            Err(VirtioPciError::InvalidCapability)
+        );
+        config.data[0xcc / 4] = 6;
+        config.data[0xc8 / 4] = 4;
+        assert_eq!(
+            discover_net(&config, net),
             Err(VirtioPciError::IncompatibleRegions)
         );
     }

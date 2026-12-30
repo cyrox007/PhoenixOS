@@ -2,6 +2,8 @@
 """Проверки запрета возврата BIOS/IDE/PATA и старого USB в QEMU."""
 
 import importlib.util
+import socket
+import struct
 from pathlib import Path
 import unittest
 
@@ -82,6 +84,39 @@ class ModernProfileTests(unittest.TestCase):
         self.check_rejected(
             self.without_device("nvme,id=phoenix-nvme,serial=PhoenixNVM01,drive=phoenix-nvm")
         )
+
+    def test_only_isolated_modern_network_backend(self):
+        i = self.arguments.index("-netdev") + 1
+        for backend in ("user,id=phoenix-net", "tap,id=phoenix-net", "bridge,id=phoenix-net",
+                        "socket,id=phoenix-net,listen=:8080", "socket,id=phoenix-net,fd=3,other=4"):
+            with self.subTest(backend=backend):
+                args = list(self.arguments)
+                args[i] = backend
+                self.check_rejected(args)
+        self.check_rejected(self.arguments + ["-nic", "user"])
+        self.check_rejected(self.arguments + ["-netdev", "user,id=other"])
+        args = list(self.arguments)
+        index = next(i for i, part in enumerate(args) if part.startswith("virtio-net-pci,"))
+        args[index] = args[index].replace("disable-legacy=on", "disable-legacy=off")
+        self.check_rejected(args)
+
+    def test_host_exchange_checks_bytes_and_returns_exact_reply(self):
+        guest_mac = bytes.fromhex("525400123456")
+        host_mac = bytes.fromhex("020000000002")
+        sequence = 9
+        payload = bytes(sequence ^ i for i in range(14, 64))
+        frame = host_mac + guest_mac + b"\x88\xb5" + payload
+        host, guest = socket.socketpair()
+        with host, guest:
+            host.settimeout(1)
+            guest.settimeout(1)
+            guest.sendall(struct.pack("!I", len(frame)) + frame)
+            QEMU.exchange_net_frame(host, sequence)
+            self.assertEqual(QEMU.read_exact(guest, 4), struct.pack("!I", 64))
+            self.assertEqual(QEMU.read_exact(guest, 64), guest_mac + host_mac + b"\x88\xb5" + bytes(b ^ 0xa5 for b in payload))
+            guest.sendall(struct.pack("!I", len(frame)) + bytes(64))
+            with self.assertRaises(RuntimeError):
+                QEMU.exchange_net_frame(host, sequence)
 
     def test_pflash_required_for_both_firmware_regions(self):
         missing = list(self.arguments)

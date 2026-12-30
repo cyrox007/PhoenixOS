@@ -20,6 +20,7 @@ phoenix-framebuffer = { path = "../crates/phoenix-framebuffer" }
 phoenix-ipc = { path = "../crates/ipc-model" }
 phoenix-input = { path = "../crates/input-queue" }
 phoenix-memory = { path = "../crates/boot-memory" }
+phoenix-network = { path = "../crates/network" }
 phoenix-pcie = { path = "../crates/pcie" }
 phoenix-process = { path = "../crates/process-model" }
 phoenix-process-manager = { path = "../crates/process-manager" }

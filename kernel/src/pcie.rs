@@ -39,6 +39,7 @@ pub struct PlatformPcieSummary {
     pub graphics: GraphicsInventory,
     pub legacy: LegacyPciAudit,
     pub first_edu: Option<PcieFunction>,
+    pub first_virtio_net: Option<PcieFunction>,
 }
 
 impl PlatformPcieSummary {
@@ -55,6 +56,7 @@ impl PlatformPcieSummary {
             graphics: GraphicsInventory::empty(),
             legacy: LegacyPciAudit::new(),
             first_edu: None,
+            first_virtio_net: None,
         }
     }
 
@@ -111,6 +113,11 @@ pub fn enumerate(
         let mut nvme_count = 0_u32;
         let segment_summary = phoenix_pcie::enumerate_segment(&access, segment, |function| {
             summary.graphics.observe(&access, function);
+            if summary.first_virtio_net.is_none()
+                && phoenix_pcie::virtio_pci::is_modern_net(function)
+            {
+                summary.first_virtio_net = Some(function);
+            }
             summary.legacy.observe(function);
             if summary.first_edu.is_none()
                 && function.vendor_id == EDU_VENDOR_ID

@@ -232,6 +232,7 @@ dependencies = [
  "phoenix-input",
  "phoenix-ipc",
  "phoenix-memory",
+ "phoenix-network",
  "phoenix-pcie",
  "phoenix-process",
  "phoenix-process-manager",

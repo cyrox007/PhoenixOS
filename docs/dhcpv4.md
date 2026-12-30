@@ -51,7 +51,24 @@ socketpair (без NAT/TAP/bridge/Internet). Независимый Python fixtu
 Финальный quiet gate требует отсутствия новых данных и EOF до разрешения
 сброса. Все прежние сетевые/CPL3/GPU/NVMe/USB и diagnostic gates сохранены.
 
-Hosted KVM и итоговые номера запусков добавляются только после фактического
-успеха. Физических испытаний не было. Только временные additive pull_request
+Фактический hosted QEMU/KVM [CI №52860772988 / job 163641440447](https://github.com/cyrox007/PhoenixOS/actions/runs/52860772988/job/163641440447)
+на exact code HEAD 37891a43ac9a9bfc8043c0e60ae0233bca8aa981 (tree
+69fb0504d02d682c4f0f4ce38e38ed7697faaa44) подтвердил девять стадий после
+прежних raw/ARP/ICMP/UDP/TCP и девяти socket CPL3 стадий: три TX,
+девять RX включая финальный gate. Bad XID/duplicate option/foreign
+server/MAC/подмена адреса отклонены, действительный ACK дал аренду,
+срок аренды/timeout проверен по синтетическим монотонным миллисекундам,
+поздний OFFER отклонён. Финальный quiet gate проверен до сброса:
+`virtio net shutdown: OK pages=8 tx=40 rx=47 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 dhcp=1 invalid_rx=9 wrong_port=1`.
+Прежние NVMe/PhoenixFS generation=5 commands=107, возврат 6 DMA-страниц,
+GPU/USB/user mode, три пассивных diagnostic режима прошли. IOMMU
+[№52860773001](https://github.com/cyrox007/PhoenixOS/actions/runs/52860773001),
+IVRS [№52860773111](https://github.com/cyrox007/PhoenixOS/actions/runs/52860773111)
+успешны; локально Rust 590/590 (62 network, 8 DHCP), 14 host fixture tests,
+полный UEFI (5 308 416 B SHA256
+be90747f13eaa533df190655b561e67904ffc44e8866f8d96b847235b33f282b).
+Постоянный kernel_main stack 0xd000+0x188 идентичен #369; DHCP helper
+0x7e8, guarded stack не увеличен. Физических испытаний не было.
+Только временные additive pull_request
 triggers для базы feat/socket-abi-0-4: после слияния предков retarget на develop,
 удалить временные stacked base triggers и повторно пройти обязательные CI.

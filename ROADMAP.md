@@ -24,6 +24,8 @@
 
 ## Шестой критерий 0.4: native системный интерфейс локальных сокетов — проверен в QEMU
 
+Stacked PR #370 зависит от #369 и всех его предков. [CI/KVM №52860772988](https://github.com/cyrox007/PhoenixOS/actions/runs/52860772988/job/163641440447) на 37891a43 подтверждает bounded DHCPv4 DORA в прежней закрытой socketpair: 9 DHCP host stages, bad XID/options/server/MAC/yiaddr rejected, lease expiry/timeout/late OFFER, финальный quiet gate, 40TX/47RX и возврат 8 DMA pages. Прежние CPL3, NVMe/GPU/USB/user mode и passive diagnostics пройдены, IOMMU/IVRS зелёные. DHCPv4/DNS единый критерий TASKS: **6/11 в stacked #370, DNS ещё нет**. DHCP не аутентифицирует сервер, без автоматического применения, renewal и физической сети. [Контракт](docs/dhcpv4.md). Physical DMA 15/17 и develop неизменны.
+
 Stacked PR #369 зависит от #368/#367/#366/#365/#364. [CI/KVM №52858315783](https://github.com/cyrox007/PhoenixOS/actions/runs/52858315783) на 85493973 подтвердил два настоящих CPL3 процесса, 9 socket host stages, native create/bind/connect/listen/one-shot accept/send/recv/close, capability/owner/generation, writable/readable memory checks, nonblocking, exit cleanup, strict quiet gate и безопасный reset. 37TX/38RX, возврат 8 DMA страниц, прежние NVMe/GPU/USB/user modes и passive diagnostics пройдены. R02 восстановил постоянный kernel_main stack frame до baseline без увеличения guarded stack. **6/11 только в stacked-ветке #369**, develop не менялся, физический DMA 15/17. [Контракт и ограничения](docs/socket-abi.md): не POSIX, не универсальный фоновый сетевой сервис, только заданная local on-link пара и ранний CPL3 context. Следующие программные критерии DHCPv4/DNS отдельно.
 
 ## Пятый критерий 0.4: локальные UDP и TCP — проверены в QEMU

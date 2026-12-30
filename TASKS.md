@@ -6,7 +6,7 @@
 
 ## Текущий этап
 
-**0.3 «Устройства и драйверы» — основные программные критерии 43/43, аудит 6/6 испытан на QEMU.** Следующая очередь разработки — **0.4 «Базовая сеть» (6/11 в проверенной stacked-ветке #369; базовые локальные UDP/TCP и native sockets, не слито)**. Проведена только пассивная физическая диагностика ASUS; полная аппаратная приёмка DMA — 15/17.
+**0.3 «Устройства и драйверы» — основные программные критерии 43/43, аудит 6/6 испытан на QEMU.** Следующая очередь разработки — **0.4 «Базовая сеть» (6/11 в проверенной stacked-ветке #370; bounded DHCPv4 DORA подтверждён, DNS ещё нет, не слито)**. Проведена только пассивная физическая диагностика ASUS; полная аппаратная приёмка DMA — 15/17.
 
 Завершено перед текущей очередью:
 
@@ -252,7 +252,7 @@
 
 ## Следующая очередь — 0.4 «Базовая сеть»
 
-Сетевые критерии **начаты**, программная и виртуальная приёмка **6/11 в stacked-ветке #369** ([CI №52858315783](https://github.com/cyrox007/PhoenixOS/actions/runs/52858315783)). До слияния #364–#369 в develop этот прирост не считается слитым:
+Сетевые критерии **начаты**, программная и виртуальная приёмка **6/11 в stacked-ветке #370** ([CI №52860772988](https://github.com/cyrox007/PhoenixOS/actions/runs/52860772988)). До слияния #364–#370 в develop этот прирост не считается слитым:
 
 - [x] общий интерфейс сетевого адаптера — независимый `phoenix-network`, неблокирующие операции передачи и приёма, контроль размеров кадров и буферов, модульные проверки; подробности: `docs/network-interface.md`;
 - [x] драйвер VirtIO-net для QEMU — десять действительных двусторонних кадров через штатный `NetworkInterface` и изолированную пару сокетов; подтверждены короткий RX-буфер, оборачивание кольца, завершение TX, сброс и возврат 8 страниц DMA. [CI №52841506311](https://github.com/cyrox007/PhoenixOS/actions/runs/52841506311), также проверены IOMMU №52841506150 и IVRS №52841506144; физических испытаний не было;
@@ -261,7 +261,7 @@
 - [x] IPv4 и ICMPv4 — `no_std` строгий формат IPv4 без options/fragments, Internet checksum, ICMP Echo Request/Reply через существующий ARP; два действительных двусторонних Echo обмена (13/10 байт данных), bad checksum отклонён без ответа, прежние кадры и ARP, 14 TX/15 RX и возврат 8 DMA-страниц. [CI №52846861664](https://github.com/cyrox007/PhoenixOS/actions/runs/52846861664), IOMMU №52846861646, IVRS №52846861649 успешны; физических испытаний не было; [контракт](docs/ipv4-icmpv4.md);
 - [x] UDP и TCP — базовый локальный виртуальный профиль, UDP codec/endpoint (#367), TCP один endpoint, stop-and-wait 512 B, MSS, handshake/data/sequence/ACK/FIN/RST/bounded retransmit (#368). Реальный KVM подтвердил 13 TCP этапов, 11TX/12RX TCP, прежние raw/ARP/ICMP/UDP, 27TX/31RX всего и возврат 8 DMA страниц [CI №52852339062](https://github.com/cyrox007/PhoenixOS/actions/runs/52852339062), IOMMU/IVRS успешны. Без универсального стека/socket ABI/congestion/reassembly/физической сети; [UDP](docs/udp.md), [TCP](docs/tcp.md);
 - [x] системный интерфейс сокетов — ограниченный native ABI локальной виртуальной сети (#369): capability/owner/generation, bounded 4 slots/2 owner/512 B, проверяемые user buffers, UDP и TCP create/bind/connect/listen/one-shot accept/send/recv/close, nonblocking и exit cleanup. [CI/KVM №52858315783](https://github.com/cyrox007/PhoenixOS/actions/runs/52858315783) подтвердил два реальных CPL3 процесса, 9 host stages, quiet gate и безопасный reset, весь прежний boot и 3 пассивных диагностики; 37TX/38RX и возврат 8 DMA pages. Не POSIX и не универсальный фоновый сервис; [контракт](docs/socket-abi.md);
-- [ ] DHCPv4 и DNS;
+- [ ] DHCPv4 и DNS — bounded локальный DHCPv4 bootstrap DORA подтверждён в #370: [CI/KVM №52860772988](https://github.com/cyrox007/PhoenixOS/actions/runs/52860772988/job/163641440447), 9 host DHCP stages (3 TX/9 RX с quiet gate), отказ неверных XID/options/server/MAC/yiaddr, expiry/timeout/late OFFER, 40TX/47RX всего и безопасный возврат 8 DMA pages; без автоматической настройки сети/renewal/физической сети. DNS ещё не выполнен, поэтому пункт не отмечен. [Контракт](docs/dhcpv4.md);
 - [ ] обратный интерфейс;
 - [ ] консольная настройка сети;
 - [ ] сетевые проверки в QEMU.

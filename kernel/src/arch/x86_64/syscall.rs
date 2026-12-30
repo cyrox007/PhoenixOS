@@ -1,11 +1,13 @@
 use core::arch::{global_asm, x86_64::__cpuid};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use core::num::NonZeroU16;
 use phoenix_capability::{CapabilityError, CapabilityHandle, ObjectKind, Rights};
 use phoenix_ipc::{
     EndpointId, EndpointRegistry, EndpointRegistryError, IpcError, IpcSendError, Message,
     send_with_capability,
 };
+use phoenix_network::{arp::Ipv4Address, socket};
 use phoenix_process::{ProcessCapabilitySet, ProcessId};
 use phoenix_syscall_abi::{
     FILE_OPEN_CREATE, FILE_OPEN_READ, FILE_OPEN_TRUNCATE, FILE_OPEN_WRITE, FILE_READY_ERROR,
@@ -17,6 +19,11 @@ use phoenix_syscall_abi::{
     SYSCALL_IPC_RECEIVE, SYSCALL_IPC_SEND, SYSCALL_PROCESS_EXIT, SYSCALL_STATUS_ACCESS_DENIED,
     SYSCALL_STATUS_BAD_ARGUMENTS, SYSCALL_STATUS_OPERATION_NOT_READY, SYSCALL_STATUS_UNKNOWN_CALL,
     SyscallRequest, SyscallReturn, SyscallStatus,
+};
+use phoenix_syscall_abi::{
+    PackedSocketDescriptor, SOCKET_DATAGRAM, SOCKET_MAX_BUFFER, SOCKET_STREAM,
+    SYSCALL_SOCKET_ACCEPT, SYSCALL_SOCKET_BIND, SYSCALL_SOCKET_CLOSE, SYSCALL_SOCKET_CONNECT,
+    SYSCALL_SOCKET_CREATE, SYSCALL_SOCKET_LISTEN, SYSCALL_SOCKET_RECV, SYSCALL_SOCKET_SEND,
 };
 use phoenix_vfs::{
     AccessMode, DescriptorError, DescriptorTable, FileDescriptor, FileSystemId, FileSystemRegistry,
@@ -176,6 +183,58 @@ static CURRENT_FILESYSTEM_REGISTRY: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_MOUNT_TABLE: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_FILE_DESCRIPTORS: AtomicUsize = AtomicUsize::new(0);
 
+pub const SOCKET_CAPABILITY_OBJECT: u64 = 0x534f_434b_4554;
+pub type KernelSocketService = socket::Service<crate::virtio_net::ActiveNet>;
+static CURRENT_SOCKET_SERVICE: AtomicUsize = AtomicUsize::new(0);
+static CURRENT_SOCKET_TIME: AtomicU64 = AtomicU64::new(0);
+
+/// # Safety
+/// Service остаётся живой/эксклюзивной до снятия guard; однопроцессорный
+/// CPL3 dispatcher с отключёнными прерываниями. now_ms задаёт ядро,
+/// не пользователь; ранний boot probe выполняется в фиксированном времени.
+pub unsafe fn install_current_socket_context(
+    service: &mut KernelSocketService,
+    now_ms: u64,
+) -> Option<CurrentSocketContextGuard> {
+    let owner = current_process_id()?;
+    let ptr = service as *mut KernelSocketService as usize;
+    CURRENT_SOCKET_SERVICE
+        .compare_exchange(0, ptr, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    CURRENT_SOCKET_TIME.store(now_ms, Ordering::Release);
+    Some(CurrentSocketContextGuard { ptr, owner })
+}
+pub struct CurrentSocketContextGuard {
+    ptr: usize,
+    owner: ProcessId,
+}
+impl Drop for CurrentSocketContextGuard {
+    fn drop(&mut self) {
+        if CURRENT_SOCKET_SERVICE
+            .compare_exchange(self.ptr, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let service = unsafe { &mut *(self.ptr as *mut KernelSocketService) };
+            service.cleanup(self.owner.0, CURRENT_SOCKET_TIME.load(Ordering::Acquire));
+        }
+    }
+}
+impl CurrentSocketContextGuard {
+    pub fn remaining(&self) -> usize {
+        with_socket_context(|service, _| service.count()).expect("socket context missing")
+    }
+}
+fn with_socket_context<T>(operation: impl FnOnce(&mut KernelSocketService, u64) -> T) -> Option<T> {
+    let ptr = CURRENT_SOCKET_SERVICE.load(Ordering::Acquire);
+    if ptr == 0 {
+        return None;
+    }
+    let service = unsafe { &mut *(ptr as *mut KernelSocketService) };
+    Some(operation(
+        service,
+        CURRENT_SOCKET_TIME.load(Ordering::Acquire),
+    ))
+}
 pub struct CurrentFileContextGuard {
     filesystems: usize,
     mounts: usize,
@@ -1079,6 +1138,14 @@ fn dispatch(request: SyscallRequest) -> SyscallReturn {
         SYSCALL_FILE_POLL => return dispatch_file_poll(request),
         SYSCALL_CONSOLE_WRITE => return dispatch_console_write(request),
         SYSCALL_INPUT_READ => return dispatch_input_read(request),
+        SYSCALL_SOCKET_CREATE
+        | SYSCALL_SOCKET_BIND
+        | SYSCALL_SOCKET_CONNECT
+        | SYSCALL_SOCKET_LISTEN
+        | SYSCALL_SOCKET_ACCEPT
+        | SYSCALL_SOCKET_SEND
+        | SYSCALL_SOCKET_RECV
+        | SYSCALL_SOCKET_CLOSE => return dispatch_socket(request),
         SELF_TEST_NUMBER => {}
         _ => return syscall_failure(SYSCALL_STATUS_UNKNOWN_CALL),
     }
@@ -1088,6 +1155,152 @@ fn dispatch(request: SyscallRequest) -> SyscallReturn {
     }
 
     SyscallReturn::success(SELF_TEST_RESULT)
+}
+
+fn socket_result(result: Option<Result<u64, socket::Error>>) -> SyscallReturn {
+    use phoenix_syscall_abi::{
+        SYSCALL_STATUS_CONNECTION_RESET, SYSCALL_STATUS_RESOURCE_EXHAUSTED,
+        SYSCALL_STATUS_TRANSPORT_ERROR,
+    };
+    match result {
+        Some(Ok(v)) => SyscallReturn::success(v),
+        Some(Err(socket::Error::AccessDenied)) => syscall_failure(SYSCALL_STATUS_ACCESS_DENIED),
+        Some(Err(socket::Error::NotReady)) | None => {
+            syscall_failure(SYSCALL_STATUS_OPERATION_NOT_READY)
+        }
+        Some(Err(socket::Error::Capacity)) => syscall_failure(SYSCALL_STATUS_RESOURCE_EXHAUSTED),
+        Some(Err(socket::Error::Reset)) => syscall_failure(SYSCALL_STATUS_CONNECTION_RESET),
+        Some(Err(socket::Error::Transport)) => syscall_failure(SYSCALL_STATUS_TRANSPORT_ERROR),
+        Some(Err(_)) => syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS),
+    }
+}
+fn dispatch_socket(request: SyscallRequest) -> SyscallReturn {
+    let [a, b, c, d, e, f] = request.arguments;
+    let used = match request.number {
+        SYSCALL_SOCKET_CREATE | SYSCALL_SOCKET_BIND => 2,
+        SYSCALL_SOCKET_CONNECT
+        | SYSCALL_SOCKET_LISTEN
+        | SYSCALL_SOCKET_SEND
+        | SYSCALL_SOCKET_RECV => 3,
+        _ => 1,
+    };
+    if request.arguments[used..].iter().any(|v| *v != 0) || d != 0 || e != 0 || f != 0 {
+        return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
+    }
+    let Some(owner) = current_process_id() else {
+        return syscall_failure(SYSCALL_STATUS_OPERATION_NOT_READY);
+    };
+    if request.number == SYSCALL_SOCKET_CREATE {
+        let kind = match b {
+            SOCKET_DATAGRAM => socket::Kind::Datagram,
+            SOCKET_STREAM => socket::Kind::Stream,
+            _ => return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS),
+        };
+        let capability = PackedCapabilityHandle::from_raw(a);
+        let authorized = with_current_process_capabilities(
+            |set| matches!(set.require(CapabilityHandle{slot:capability.slot(),generation:capability.generation()},Rights::READ.union(Rights::WRITE)),Ok(cap) if cap.kind==ObjectKind::Device&&cap.object.0==SOCKET_CAPABILITY_OBJECT),
+        );
+        if authorized != Some(true) {
+            return syscall_failure(SYSCALL_STATUS_ACCESS_DENIED);
+        }
+        return socket_result(with_socket_context(|service, _| {
+            service.create(owner.0, kind).map(|h| {
+                PackedSocketDescriptor::new(h.slot, h.generation)
+                    .unwrap()
+                    .raw()
+            })
+        }));
+    }
+    let Some(h) = PackedSocketDescriptor::from_raw(a) else {
+        return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
+    };
+    let handle = socket::Handle {
+        slot: h.slot,
+        generation: h.generation,
+    };
+    match request.number {
+        SYSCALL_SOCKET_BIND => {
+            let Some(port) = u16::try_from(b).ok().and_then(NonZeroU16::new) else {
+                return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
+            };
+            socket_result(with_socket_context(|s, _| {
+                s.bind(owner.0, handle, port).map(|_| 0)
+            }))
+        }
+        SYSCALL_SOCKET_CONNECT | SYSCALL_SOCKET_LISTEN => {
+            let Some(ip) = u32::try_from(b)
+                .ok()
+                .and_then(|v| Ipv4Address::new(v.to_be_bytes()).ok())
+            else {
+                return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
+            };
+            let Some(port) = u16::try_from(c).ok().and_then(NonZeroU16::new) else {
+                return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
+            };
+            socket_result(with_socket_context(|s, now| {
+                if request.number == SYSCALL_SOCKET_CONNECT {
+                    s.connect(owner.0, handle, ip, port, now)
+                } else {
+                    s.listen(owner.0, handle, ip, port, now)
+                }
+                .map(|_| 0)
+            }))
+        }
+        SYSCALL_SOCKET_ACCEPT => socket_result(with_socket_context(|s, now| {
+            s.accept(owner.0, handle, now).map(|h| {
+                PackedSocketDescriptor::new(h.slot, h.generation)
+                    .unwrap()
+                    .raw()
+            })
+        })),
+        SYSCALL_SOCKET_CLOSE => socket_result(with_socket_context(|s, now| {
+            s.close(owner.0, handle, now).map(|_| 0)
+        })),
+        SYSCALL_SOCKET_SEND | SYSCALL_SOCKET_RECV => {
+            if c > SOCKET_MAX_BUFFER || phoenix_vm::UserBuffer::for_array(b, c, 1, 1).is_err() {
+                return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
+            }
+            let write = request.number == SYSCALL_SOCKET_RECV;
+            if with_current_process_address_space(|space| space.validate_user_access(b, c, write))
+                != Some(true)
+            {
+                return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
+            }
+            let mut buffer = [0; socket::BUFFER_LEN];
+            if !write {
+                let Some(Ok(data)) = with_current_process_address_space(|space| {
+                    file_user_memory::copy_from_user(space, b, c, &mut buffer)
+                }) else {
+                    return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
+                };
+                return socket_result(with_socket_context(|s, now| {
+                    s.send(owner.0, handle, data, now).map(|n| n as u64)
+                }));
+            }
+            // peek before protected copy-out; consume only on successful entire write.
+            let result = with_socket_context(|s, now| {
+                s.peek(owner.0, handle, &mut buffer[..c as usize], now)
+            });
+            let Some(Ok(n)) = result else {
+                return socket_result(result.map(|v| v.map(|n| n as u64)));
+            };
+            if !matches!(
+                with_current_process_address_space(|space| file_user_memory::copy_to_user(
+                    space,
+                    b,
+                    c,
+                    &buffer[..n]
+                )),
+                Some(Ok(()))
+            ) {
+                return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
+            }
+            socket_result(with_socket_context(|s, _| {
+                s.consume(owner.0, handle, n).map(|_| n as u64)
+            }))
+        }
+        _ => syscall_failure(SYSCALL_STATUS_UNKNOWN_CALL),
+    }
 }
 
 /// Читает только одну запись. Проверяет право и всю пользовательскую
@@ -1495,6 +1708,9 @@ fn dispatch_process_exit(request: SyscallRequest) -> SyscallReturn {
         return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
     }
 
+    if let Some(owner) = current_process_id() {
+        let _ = with_socket_context(|s, now| s.cleanup(owner.0, now));
+    }
     USER_PROCESS_EXIT_STATUS.store(request.arguments[0], Ordering::Release);
     USER_PROCESS_EXITED.store(true, Ordering::Release);
     SyscallReturn::success(0)

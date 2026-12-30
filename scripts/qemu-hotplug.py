@@ -423,13 +423,13 @@ def expect_guest_udp_reply(connection):
     print("UDP host verified guest reply: OK even_data=8 checksum=1", flush=True)
 
 
-def tcp_frame(from_guest, ip_id, sequence, acknowledgement, flags, data=b"", corrupt=False):
+def tcp_frame(from_guest, ip_id, sequence, acknowledgement, flags, data=b"", corrupt=False, ports=(9100,9101)):
     """Фиксированная пара для закрытой socketpair; независимый checksum Python."""
     guest, host = bytes.fromhex("525400123456"), bytes.fromhex("020000000002")
     guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
     sender_mac, destination_mac = (guest, host) if from_guest else (host, guest)
     sender_ip, destination_ip = (guest_ip, host_ip) if from_guest else (host_ip, guest_ip)
-    sport, dport = (9100, 9101) if from_guest else (9101, 9100)
+    sport, dport = ports if from_guest else ports[::-1]
     options = bytes.fromhex("02040200") if not from_guest and flags & 2 else b""
     message = struct.pack("!HHIIBBHHH", sport, dport, sequence, acknowledgement, 0x60 if options else 0x50, flags, 512, 0, 0) + options + data
     pseudo = sender_ip + destination_ip + struct.pack("!BBH", 0, 6, len(message))
@@ -474,6 +474,58 @@ def exchange_tcp_stage(connection, stage):
     print(f"TCP host stage: OK stage={stage + 1} tx={len(outgoing)} rx={int(incoming is not None)}", flush=True)
 
 
+def socket_gate():
+    return (bytes.fromhex("52540012345602000000000288b5") + b"socket-gate").ljust(60,b"\x00")
+
+
+SOCKET_MARKERS = [
+    "socket userspace udp sent: OK",
+    "socket userspace udp received stale denied: OK",
+    "socket userspace tcp syn ready: OK",
+    "socket userspace tcp data sent: OK",
+    "socket userspace tcp received closed: OK",
+    "socket userspace passive listening: OK",
+    "socket userspace passive accepted: OK",
+    "socket user process exit cleanup: OK",
+    "socket CPL3 owner isolation cleanup: OK",
+]
+
+
+def exchange_socket_stage(connection, stage):
+    guest, host = bytes.fromhex("525400123456"), bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192,0,2,1]), bytes([192,0,2,2])
+    def tx(ip_id, seq, ack, flags, data=b"",ports=(9300,9301)):
+        expect_net_frame(connection,tcp_frame(True,ip_id,seq,ack,flags,data,ports=ports),SOCKET_MARKERS[stage])
+    def rx(ip_id, seq, ack, flags, data=b"",ports=(9300,9301)):
+        send_net_frame(connection,tcp_frame(False,ip_id,seq,ack,flags,data,ports=ports))
+    if stage==0:
+        expect_net_frame(connection,udp_frame(guest,host,guest_ip,host_ip,0x2601,9200,9201,b"socket-udp"),"socket UDP")
+        send_net_frame(connection,udp_frame(host,guest,host_ip,guest_ip,0x4601,9201,9200,b"peer-udp"))
+    elif stage==2:
+        tx(0x2602,1000,0,2)
+        rx(0x4602,2000,1001,18)
+    elif stage==3:
+        tx(0x2603,1001,2001,16)
+        tx(0x2604,1001,2001,24,b"socket-tcp")
+        rx(0x4603,2001,1011,24,b"peer-tcp")
+    elif stage==4:
+        tx(0x2605,1011,2009,16)
+        tx(0x2606,1011,2009,20)
+    elif stage==5:
+        rx(0x4604,3000,0,2,ports=(9400,9401))
+        tx(0x2607,66536,3001,18,ports=(9400,9401))
+        rx(0x4605,3001,66537,24,b"passive",ports=(9400,9401))
+    elif stage==6:
+        tx(0x2608,66537,3008,16,ports=(9400,9401))
+        tx(0x2609,66537,3008,24,b"accepted",ports=(9400,9401))
+        tx(0x260a,66545,3008,20,ports=(9400,9401))
+    elif stage==8:
+        import select
+        if select.select([connection],[],[],0.1)[0]:
+            raise RuntimeError("socket: неожиданный TX после cleanup")
+    print(f"socket host stage: OK stage={stage+1}",flush=True)
+
+
 def main():
     if len(sys.argv) != 5:
         raise SystemExit("Применение: qemu-hotplug.py <образ> <OVMF_CODE> <OVMF_VARS> <журнал>")
@@ -505,6 +557,7 @@ def main():
         icmp_stage = 0
         udp_stage = 0
         tcp_stage = 0
+        socket_stage = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -607,6 +660,13 @@ def main():
                             raise RuntimeError("TCP: повтор или нарушение порядка этапов")
                         exchange_tcp_stage(net_host, tcp_stage)
                         tcp_stage += 1
+                        if tcp_stage==len(TCP_STAGES):
+                            send_net_frame(net_host,socket_gate())
+                    if any(marker in line for marker in SOCKET_MARKERS):
+                        if tcp_stage!=len(TCP_STAGES) or socket_stage>=len(SOCKET_MARKERS) or SOCKET_MARKERS[socket_stage] not in line:
+                            raise RuntimeError("socket: нарушение порядка этапов")
+                        exchange_socket_stage(net_host,socket_stage)
+                        socket_stage+=1
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -734,8 +794,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES):
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP и TCP обмена")
+            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS):
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP и socket CPL3 обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

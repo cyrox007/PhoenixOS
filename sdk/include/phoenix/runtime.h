@@ -24,6 +24,8 @@ extern "C" {
 #define PHOENIX_EIO 5
 #define PHOENIX_EAGAIN 11
 #define PHOENIX_EINVAL 22
+#define PHOENIX_ENFILE 23
+#define PHOENIX_ECONNRESET 104
 #define PHOENIX_ENOSYS 38
 
 typedef struct PhoenixFileDescriptor {
@@ -66,6 +68,19 @@ PhoenixRuntimeCallResult phoenix_file_poll(
     PhoenixFileDescriptor descriptor,
     uint64_t events
 );
+
+/* Native experimental socket ABI (not POSIX); IPv4 argument in network byte order. */
+#define PHOENIX_SOCKET_DATAGRAM UINT64_C(1)
+#define PHOENIX_SOCKET_STREAM UINT64_C(2)
+#define PHOENIX_SOCKET_MAX_BUFFER UINT64_C(512)
+PhoenixRuntimeCallResult phoenix_socket_create(uint64_t capability, uint64_t kind);
+PhoenixRuntimeCallResult phoenix_socket_bind(uint64_t handle, uint64_t port);
+PhoenixRuntimeCallResult phoenix_socket_connect(uint64_t handle, uint64_t ip, uint64_t port);
+PhoenixRuntimeCallResult phoenix_socket_listen(uint64_t handle, uint64_t ip, uint64_t port);
+PhoenixRuntimeCallResult phoenix_socket_accept(uint64_t handle);
+PhoenixRuntimeCallResult phoenix_socket_send(uint64_t handle, const uint8_t *data, uint64_t len);
+PhoenixRuntimeCallResult phoenix_socket_recv(uint64_t handle, uint8_t *data, uint64_t len);
+PhoenixRuntimeCallResult phoenix_socket_close(uint64_t handle);
 
 int32_t phoenix_errno_from_status(uint64_t status);
 

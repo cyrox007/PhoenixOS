@@ -222,6 +222,13 @@ impl<const N: usize> Resolver<N> {
         }
     }
 
+    pub const fn local_ip(&self) -> Ipv4Address {
+        self.local_ip
+    }
+    pub const fn local_mac(&self) -> MacAddress {
+        self.local_mac
+    }
+
     fn check_interface<D: NetworkDevice>(
         &self,
         interface: &NetworkInterface<D>,

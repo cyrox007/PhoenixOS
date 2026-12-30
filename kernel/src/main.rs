@@ -571,6 +571,129 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         format_args!("virtio arp reply queued: OK bytes=60"),
     );
 
+    // IPv4/ICMPv4 Echo на той же локальной линии и уже разрешённом ARP.
+    // Нет маршрутизации, внешнего сетевого доступа или физических устройств.
+    use phoenix_network::icmpv4::{
+        Echo, EchoError, Endpoint, IcmpError, Kind, Request, Scratch, SendOutcome,
+    };
+    let endpoint = Endpoint::new(local_ip, local_mac);
+    let mut icmp_scratch = Scratch::new();
+    let echo_request = Request {
+        peer: peer_ip,
+        ip_id: 0x2301,
+        identifier: 0x1234,
+        sequence: 1,
+        data: b"phoenix-icmp!",
+    };
+    let mut sent = false;
+    for _ in 0..120_000_000_u32 {
+        match endpoint.request(&mut interface, &mut arp, echo_request, 4, &mut icmp_scratch) {
+            Ok(SendOutcome::Sent) => {
+                sent = true;
+                break;
+            }
+            Err(EchoError::Network(phoenix_network::NetworkError::WouldBlock)) => {
+                core::hint::spin_loop()
+            }
+            result => panic!("ICMP request: {result:?}"),
+        }
+    }
+    assert!(sent, "ICMP request timeout");
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio icmp request ready: OK id=1234 seq=1 bytes=13"),
+    );
+    fn wait_icmp_frame<D: phoenix_network::NetworkDevice>(
+        interface: &mut phoenix_network::NetworkInterface<D>,
+        input: &mut [u8],
+    ) -> usize {
+        for _ in 0..120_000_000_u32 {
+            match interface.poll_receive(input).expect("ICMP RX") {
+                Some(length) => return length,
+                None => core::hint::spin_loop(),
+            }
+        }
+        panic!("ICMP RX timeout");
+    }
+    let mut icmp_frame = [0; 1514];
+    let length = wait_icmp_frame(&mut interface, &mut icmp_frame);
+    assert_eq!(length, 60);
+    let reply = endpoint
+        .receive(&icmp_frame[..length])
+        .expect("неверный ICMP ответ")
+        .expect("нет ICMP ответа");
+    assert_eq!(reply.peer_ip(), peer_ip);
+    assert_eq!(reply.peer_mac(), peer_mac);
+    assert_eq!(
+        reply.echo(),
+        Echo {
+            kind: Kind::Reply,
+            identifier: 0x1234,
+            sequence: 1,
+            data: b"phoenix-icmp!"
+        }
+    );
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio icmp reply received: OK id=1234 seq=1 bytes=13"),
+    );
+    let length = wait_icmp_frame(&mut interface, &mut icmp_frame);
+    assert_eq!(length, 60);
+    assert_eq!(
+        endpoint.receive(&icmp_frame[..length]),
+        Err(EchoError::Icmp(IcmpError::Checksum))
+    );
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio icmp invalid dropped: OK checksum=1"),
+    );
+    let length = wait_icmp_frame(&mut interface, &mut icmp_frame);
+    assert_eq!(length, 60);
+    let request = endpoint
+        .receive(&icmp_frame[..length])
+        .expect("неверный ICMP запрос")
+        .expect("нет ICMP запроса");
+    assert_eq!(request.peer_ip(), peer_ip);
+    assert_eq!(request.peer_mac(), peer_mac);
+    assert_eq!(
+        request.echo(),
+        Echo {
+            kind: Kind::Request,
+            identifier: 0x4321,
+            sequence: 2,
+            data: b"host-echo\0"
+        }
+    );
+    let mut replied = false;
+    for _ in 0..120_000_000_u32 {
+        match endpoint.reply(
+            &mut interface,
+            &mut arp,
+            &request,
+            0x2302,
+            5,
+            &mut icmp_scratch,
+        ) {
+            Ok(SendOutcome::Sent) => {
+                replied = true;
+                break;
+            }
+            Err(EchoError::Network(phoenix_network::NetworkError::WouldBlock)) => {
+                core::hint::spin_loop()
+            }
+            result => panic!("ICMP reply: {result:?}"),
+        }
+    }
+    assert!(replied, "ICMP reply timeout");
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio icmp reply queued: OK id=4321 seq=2 bytes=10"),
+    );
+
     let mut active_net = interface.into_device();
     let mut completed = false;
     for _ in 0..120_000_000_u32 {
@@ -591,7 +714,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial::line(
         &mut out,
         "INFO",
-        format_args!("virtio net shutdown: OK pages={returned} tx=12 rx=12 wrap=1 arp=2"),
+        format_args!(
+            "virtio net shutdown: OK pages={returned} tx=14 rx=15 wrap=1 arp=2 icmp=2 invalid_rx=1"
+        ),
     );
 
     let (nvme_launch, nvme_cap) = unsafe { nvme_driver::probe(nvme, &mut page_table, &mut frames) }

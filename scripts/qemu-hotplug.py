@@ -344,6 +344,50 @@ def expect_guest_arp_reply(connection):
     print("ARP host verified guest reply: OK host_request=60 guest_reply=60", flush=True)
 
 
+def internet_checksum(data):
+    """Independent host fixture, one's-complement checksum including odd byte."""
+    if len(data) % 2:
+        data += b"\x00"
+    total = sum(int.from_bytes(data[i:i + 2], "big") for i in range(0, len(data), 2))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return (~total) & 0xffff
+
+
+def icmp_frame(sender_mac, destination_mac, sender_ip, destination_ip, ip_id, kind, identifier, sequence, data, corrupt=False):
+    message = struct.pack("!BBHHH", kind, 0, 0, identifier, sequence) + data
+    message = message[:2] + struct.pack("!H", internet_checksum(message)) + message[4:]
+    if corrupt:
+        message = message[:2] + bytes([message[2] ^ 1]) + message[3:]
+    header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(message), ip_id, 0x4000, 64, 1, 0, sender_ip, destination_ip)
+    header = header[:10] + struct.pack("!H", internet_checksum(header)) + header[12:]
+    return (destination_mac + sender_mac + b"\x08\x00" + header + message).ljust(60, b"\x00")
+
+
+def exchange_icmp_request(connection):
+    guest, host = bytes.fromhex("525400123456"), bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+    data = b"phoenix-icmp!"
+    expect_net_frame(connection, icmp_frame(guest, host, guest_ip, host_ip, 0x2301, 8, 0x1234, 1, data), "ICMP Echo Request")
+    send_net_frame(connection, icmp_frame(host, guest, host_ip, guest_ip, 0x4301, 0, 0x1234, 1, data))
+    print("ICMP host request/reply: OK odd_data=13 frames=60 checksum=1", flush=True)
+
+
+def send_icmp_request_to_guest(connection, corrupt=False):
+    guest, host = bytes.fromhex("525400123456"), bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+    # Distinct echo ID/sequence for the invalid packet: an incorrect reply
+    # cannot be mistaken for the later valid reply by the host verifier.
+    send_net_frame(connection, icmp_frame(host, guest, host_ip, guest_ip, 0x4302 if corrupt else 0x4303, 8, 0xdead if corrupt else 0x4321, 3 if corrupt else 2, b"host-echo\x00", corrupt))
+
+
+def expect_guest_icmp_reply(connection):
+    guest, host = bytes.fromhex("525400123456"), bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+    expect_net_frame(connection, icmp_frame(guest, host, guest_ip, host_ip, 0x2302, 0, 0x4321, 2, b"host-echo\x00"), "ICMP Echo Reply")
+    print("ICMP host verified guest reply: OK even_data=10 frames=60 checksum=1", flush=True)
+
+
 def main():
     if len(sys.argv) != 5:
         raise SystemExit("Применение: qemu-hotplug.py <образ> <OVMF_CODE> <OVMF_VARS> <журнал>")
@@ -372,6 +416,7 @@ def main():
         net_guest.close()
         net_count = 0
         arp_stage = 0
+        icmp_stage = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -422,6 +467,28 @@ def main():
                             raise RuntimeError("ARP: повтор или преждевременный ответ")
                         expect_guest_arp_reply(net_host)
                         arp_stage = 3
+                    if "virtio icmp request ready: OK" in line:
+                        if arp_stage != 3 or icmp_stage != 0:
+                            raise RuntimeError("ICMP: повтор или нарушение порядка запроса")
+                        exchange_icmp_request(net_host)
+                        icmp_stage = 1
+                    if "virtio icmp reply received: OK" in line:
+                        if icmp_stage != 1:
+                            raise RuntimeError("ICMP: нарушение порядка ответа")
+                        send_icmp_request_to_guest(net_host, corrupt=True)
+                        icmp_stage = 2
+                    if "virtio icmp invalid dropped: OK" in line:
+                        if icmp_stage != 2:
+                            raise RuntimeError("ICMP: нарушение порядка проверки checksum")
+                        send_icmp_request_to_guest(net_host)
+                        icmp_stage = 3
+                    if "virtio icmp reply queued: OK" in line:
+                        if icmp_stage != 3:
+                            raise RuntimeError("ICMP: повтор или преждевременный ответ")
+                        # Если повреждённый пакет вызвал ответ, он будет первой
+                        # записью сокета: точная сверка не позволит принять его.
+                        expect_guest_icmp_reply(net_host)
+                        icmp_stage = 4
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -549,8 +616,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10 or arp_stage != 3:
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста и полного ARP обмена")
+            if net_count != 10 or arp_stage != 3 or icmp_stage != 4:
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP и ICMP обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

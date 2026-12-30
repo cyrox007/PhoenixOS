@@ -20,7 +20,20 @@ virtio udp reply received: OK checksum=1 bytes=11
 virtio udp invalid dropped: OK checksum=1
 virtio udp wrong port ignored: OK
 virtio udp reply queued: OK bytes=8
-virtio net shutdown: OK pages=8 tx=16 rx=19 wrap=1 arp=2 icmp=2 udp=2 invalid_rx=2 wrong_port=1
+virtio tcp syn ready: OK
+virtio tcp established data queued: OK bytes=9
+virtio tcp data received: OK bytes=8
+virtio tcp duplicate ack: OK
+virtio tcp checksum rejected: OK
+virtio tcp gap rejected: OK
+virtio tcp future ack rejected: OK
+virtio tcp foreign reset rejected fin queued: OK
+virtio tcp time wait: OK
+virtio tcp duplicate fin ack closed: OK
+virtio tcp passive synack ready: OK
+virtio tcp passive established: OK
+virtio tcp peer reset: OK
+virtio net shutdown: OK pages=8 tx=27 rx=31 wrap=1 arp=2 icmp=2 udp=2 tcp=2 invalid_rx=3 wrong_port=1
 reference edu driver: OK
 reference edu irq dma: OK
 graphics profile discovery: OK profile=virtio-gpu vendor=1af4 id=1050

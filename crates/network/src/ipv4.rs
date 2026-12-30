@@ -7,6 +7,7 @@ pub const MAX_PACKET_LEN: usize = 1500;
 pub const MAX_PAYLOAD_LEN: usize = MAX_PACKET_LEN - HEADER_LEN;
 pub const PROTOCOL_ICMP: u8 = 1;
 pub const PROTOCOL_UDP: u8 = 17;
+pub const PROTOCOL_TCP: u8 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipv4Error {
@@ -38,6 +39,23 @@ pub fn checksum(bytes: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+/// Контрольная сумма IPv4 transport pseudoheader + сегмент (без выделения).
+pub(crate) fn transport_checksum(
+    source: Ipv4Address,
+    destination: Ipv4Address,
+    protocol: u8,
+    bytes: &[u8],
+) -> u16 {
+    debug_assert!(bytes.len() <= MAX_PAYLOAD_LEN);
+    let mut pseudo = [0; 12];
+    pseudo[..4].copy_from_slice(&source.octets());
+    pseudo[4..8].copy_from_slice(&destination.octets());
+    pseudo[9] = protocol;
+    pseudo[10..12].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
+    let sum = u32::from(!checksum(&pseudo)) + u32::from(!checksum(bytes));
+    !(((sum & 0xffff) + (sum >> 16)) as u16)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

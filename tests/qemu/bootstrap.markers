@@ -43,7 +43,17 @@ socket userspace passive accepted: OK
 socket user process exit cleanup: OK
 socket CPL3 owner isolation cleanup: OK
 socket final quiet gate: OK
-virtio net shutdown: OK pages=8 tx=37 rx=38 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 invalid_rx=3 wrong_port=1
+dhcp discover sent: OK
+dhcp foreign xid rejected: OK
+dhcp bad options rejected: OK
+dhcp offer selected request sent: OK
+dhcp foreign server rejected: OK
+dhcp foreign mac rejected: OK
+dhcp substituted address rejected: OK
+dhcp lease expired fresh discover: OK
+dhcp timeout late reply rejected: OK
+dhcp final quiet gate: OK
+virtio net shutdown: OK pages=8 tx=40 rx=47 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 dhcp=1 invalid_rx=9 wrong_port=1
 reference edu driver: OK
 reference edu irq dma: OK
 graphics profile discovery: OK profile=virtio-gpu vendor=1af4 id=1050

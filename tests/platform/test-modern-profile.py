@@ -276,6 +276,45 @@ class ModernProfileTests(unittest.TestCase):
             guest.close()
             with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):QEMU.exchange_socket_stage(host,8)
 
+    def test_host_dhcp_dora_transcript(self):
+        tx = {0:QEMU.dhcp_frame(1,0x2701),3:QEMU.dhcp_frame(3,0x2702),
+              7:QEMU.dhcp_frame(1,0x2703,xid=0x10203041)}
+        rx = [QEMU.dhcp_frame(2,0x4701,xid=0x10203042),
+              QEMU.dhcp_frame(2,0x4702,bad_options=True),
+              QEMU.dhcp_frame(2,0x4703),
+              QEMU.dhcp_frame(5,0x4704,source=bytes([192,0,2,3])),
+              QEMU.dhcp_frame(5,0x4705,mac=bytes.fromhex("020000000003")),
+              QEMU.dhcp_frame(5,0x4706,address=bytes([192,0,2,11])),
+              QEMU.dhcp_frame(5,0x4707),
+              QEMU.dhcp_frame(2,0x4708,xid=0x10203041),QEMU.dhcp_end_gate()]
+        host,guest=socket.socketpair()
+        with host,guest:
+            host.settimeout(1)
+            guest.settimeout(1)
+            for stage in range(len(QEMU.DHCP_MARKERS)):
+                if stage in tx:
+                    frame=tx[stage]
+                    self.assertEqual(frame[:6],bytes([255]*6))
+                    self.assertEqual(frame[26:34],bytes(4)+bytes([255]*4))
+                    self.assertEqual(struct.unpack("!HH",frame[34:38]),(68,67))
+                    self.assertEqual(QEMU.internet_checksum(frame[14:34]),0)
+                    pseudo=frame[26:34]+struct.pack("!BBH",0,17,len(frame)-34)
+                    self.assertEqual(QEMU.internet_checksum(pseudo+frame[34:]),0)
+                    self.assertEqual(frame[42+236:42+240],bytes([99,130,83,99]))
+                    QEMU.send_net_frame(guest,frame)
+                QEMU.exchange_dhcp_stage(host,stage)
+                QEMU.expect_net_frame(guest,rx[stage],"fixture DHCP RX")
+            self.assertEqual(len(tx),3)
+            self.assertEqual(len(rx),9)
+            QEMU.send_net_frame(guest,tx[0])
+            with self.assertRaisesRegex(RuntimeError,"неожиданный TX prefix="):
+                QEMU.exchange_dhcp_stage(host,8)
+        host,guest=socket.socketpair()
+        with host:
+            guest.close()
+            with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
+                QEMU.exchange_dhcp_stage(host,8)
+
     def test_pflash_required_for_both_firmware_regions(self):
         missing = list(self.arguments)
         index = next(

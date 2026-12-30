@@ -532,6 +532,82 @@ def exchange_socket_stage(connection, stage):
     print(f"socket host stage: OK stage={stage+1}",flush=True)
 
 
+DHCP_MARKERS = [
+    "dhcp discover sent: OK",
+    "dhcp foreign xid rejected: OK",
+    "dhcp bad options rejected: OK",
+    "dhcp offer selected request sent: OK",
+    "dhcp foreign server rejected: OK",
+    "dhcp foreign mac rejected: OK",
+    "dhcp substituted address rejected: OK",
+    "dhcp lease expired fresh discover: OK",
+    "dhcp timeout late reply rejected: OK",
+]
+
+
+def dhcp_frame(kind, ip_id, xid=0x10203040, source=bytes([192,0,2,2]),
+               mac=bytes.fromhex("020000000002"), address=bytes([192,0,2,10]), bad_options=False):
+    """Independent BOOTP/DHCP wire fixture through inherited QEMU socketpair only."""
+    guest = bytes.fromhex("525400123456")
+    m = bytearray(300)
+    client = kind in (1,3)
+    m[:4] = bytes([1 if client else 2,1,6,0])
+    m[4:8] = struct.pack("!I",xid)
+    m[10] = 0x80
+    m[28:34] = guest
+    m[236:240] = bytes([99,130,83,99])
+    options = bytes([53,1,kind])
+    if client:
+        options += bytes([61,7,1])+guest
+        if kind == 3:
+            options += bytes([50,4])+address+bytes([54,4])+source
+        options += bytes([55,1,1,255])
+    else:
+        m[16:20] = address
+        options += bytes([54,4])+source+bytes([1,4,255,255,255,0,51,4,0,0,0,60])
+        if bad_options:
+            options += bytes([53,1,kind])
+        options += bytes([255])
+    m[240:240+len(options)] = options
+    return udp_frame(guest if client else mac, bytes([255]*6),
+                     bytes(4) if client else source, bytes([255]*4),
+                     ip_id,68 if client else 67,67 if client else 68,bytes(m))
+
+
+def dhcp_end_gate():
+    return (bytes.fromhex("52540012345602000000000288b5")+b"dhcp-end").ljust(60,b"\x00")
+
+
+def exchange_dhcp_stage(connection, stage):
+    outgoing = {
+        0:dhcp_frame(1,0x2701),
+        3:dhcp_frame(3,0x2702),
+        7:dhcp_frame(1,0x2703,xid=0x10203041),
+    }
+    incoming = {
+        0:dhcp_frame(2,0x4701,xid=0x10203042),
+        1:dhcp_frame(2,0x4702,bad_options=True),
+        2:dhcp_frame(2,0x4703),
+        3:dhcp_frame(5,0x4704,source=bytes([192,0,2,3])),
+        4:dhcp_frame(5,0x4705,mac=bytes.fromhex("020000000003")),
+        5:dhcp_frame(5,0x4706,address=bytes([192,0,2,11])),
+        6:dhcp_frame(5,0x4707),
+        7:dhcp_frame(2,0x4708,xid=0x10203041),
+        8:dhcp_end_gate(),
+    }
+    if stage in outgoing:
+        expect_net_frame(connection,outgoing[stage],DHCP_MARKERS[stage])
+    else:
+        import select
+        if select.select([connection],[],[],0.1)[0]:
+            sample=connection.recv(4,socket.MSG_PEEK)
+            if not sample:
+                raise RuntimeError("DHCP: EOF до разрешения gate")
+            raise RuntimeError(f"DHCP: неожиданный TX prefix={sample.hex()}")
+    send_net_frame(connection,incoming[stage])
+    print(f"DHCP host stage: OK stage={stage+1} tx={int(stage in outgoing)} rx=1",flush=True)
+
+
 def main():
     if len(sys.argv) != 5:
         raise SystemExit("Применение: qemu-hotplug.py <образ> <OVMF_CODE> <OVMF_VARS> <журнал>")
@@ -564,6 +640,7 @@ def main():
         udp_stage = 0
         tcp_stage = 0
         socket_stage = 0
+        dhcp_stage = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -675,6 +752,11 @@ def main():
                         socket_stage+=1
                         if socket_stage==len(SOCKET_MARKERS):
                             send_net_frame(net_host,socket_end_gate())
+                    if any(marker in line for marker in DHCP_MARKERS):
+                        if socket_stage!=len(SOCKET_MARKERS) or dhcp_stage>=len(DHCP_MARKERS) or DHCP_MARKERS[dhcp_stage] not in line:
+                            raise RuntimeError("DHCP: нарушение порядка этапов")
+                        exchange_dhcp_stage(net_host,dhcp_stage)
+                        dhcp_stage+=1
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -802,8 +884,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS):
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP и socket CPL3 обмена")
+            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or dhcp_stage != len(DHCP_MARKERS):
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3 и DHCP обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

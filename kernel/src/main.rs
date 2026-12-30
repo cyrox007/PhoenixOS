@@ -978,7 +978,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         wait_icmp_frame,
     );
     active_net = dhcp_virtual_probe(active_net, &mut icmp_frame, &mut out, wait_icmp_frame);
-    active_net = dns_virtual_probe(active_net, &mut icmp_frame, &mut out, wait_icmp_frame);
     let mut completed = false;
     for _ in 0..120_000_000_u32 {
         if active_net
@@ -3289,7 +3288,10 @@ fn dhcp_virtual_probe(
     assert_eq!(&input[14..22], b"dhcp-end");
     assert!(input[22..60].iter().all(|b| *b == 0));
     serial::line(out, "INFO", format_args!("dhcp final quiet gate: OK"));
-    interface.into_device()
+    // Keep the second ownership transfer inside this isolated probe, not
+    // kernel_main. The embedded UEFI artifact (build dependency profile)
+    // otherwise retains another ActiveNet temporary on the boot stack.
+    dns_virtual_probe(interface.into_device(), input, out, wait_frame)
 }
 
 /// DNS A lookup through the same virtual Ethernet and existing ARP/UDP.

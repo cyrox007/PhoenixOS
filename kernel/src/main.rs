@@ -966,48 +966,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     assert_eq!(tcp_passive.state(), tcp::State::Reset);
     serial::line(&mut out, "INFO", format_args!("virtio tcp peer reset: OK"));
 
-    // Host releases gate only after the previous TCP reset no-output proof.
-    // No new traffic can obscure that earlier negative assertion.
-    let gate_len = wait_icmp_frame(&mut interface, &mut icmp_frame);
-    assert_eq!(gate_len, 60);
-    assert_eq!(
-        &icmp_frame[..14],
-        &[
-            0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5
-        ]
-    );
-    assert_eq!(&icmp_frame[14..25], b"socket-gate");
-    assert!(icmp_frame[25..60].iter().all(|b| *b == 0));
-    let mut socket_service = match phoenix_network::socket::Service::new(
-        interface, arp, peer_ip, peer_mac, 1000, 0x2601,
-    ) {
-        Ok(service) => service,
-        Err(_) => panic!("socket service binding"),
-    };
-    socket_abi_self_test(&mut socket_service, physical_memory_offset, &mut frames);
-    let active_net = match socket_service.into_device() {
-        Ok(device) => device,
-        Err(_) => panic!("socket service still owns descriptors"),
-    };
-    // Keep adapter live until host has independently proven that owner cleanup
-    // generated no extra bytes. A socket EOF at device reset is not a frame.
-    let mut interface = phoenix_network::NetworkInterface::new(active_net);
-    let gate_len = wait_icmp_frame(&mut interface, &mut icmp_frame);
-    assert_eq!(gate_len, 60);
-    assert_eq!(
-        &icmp_frame[..14],
-        &[
-            0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5
-        ]
-    );
-    assert_eq!(&icmp_frame[14..24], b"socket-end");
-    assert!(icmp_frame[24..60].iter().all(|b| *b == 0));
-    serial::line(
+    let mut active_net = socket_virtual_probe(
+        interface,
+        arp,
+        peer_ip,
+        peer_mac,
+        physical_memory_offset,
+        &mut frames,
+        &mut icmp_frame,
         &mut out,
-        "INFO",
-        format_args!("socket final quiet gate: OK"),
+        wait_icmp_frame,
     );
-    let mut active_net = interface.into_device();
     let mut completed = false;
     for _ in 0..120_000_000_u32 {
         if active_net
@@ -3148,6 +3117,65 @@ fn process_cr3_switch_self_test(
     if frames.free_frames() != free_before {
         panic!("CR3 self-test не вернул всю физическую память");
     }
+}
+
+/// Keep the large socket table and all temporary CPL3 mappings in their own
+/// stack frame. The subsequent NVMe/PhoenixFS acceptance already uses most
+/// of the guarded 256 KiB boot stack; keeping this frame in kernel_main
+/// would permanently consume another 8 KiB until boot completes.
+#[inline(never)]
+fn socket_virtual_probe(
+    mut interface: phoenix_network::NetworkInterface<virtio_net::ActiveNet>,
+    arp: phoenix_network::arp::Resolver<2>,
+    peer_ip: phoenix_network::arp::Ipv4Address,
+    peer_mac: phoenix_network::MacAddress,
+    physical_memory_offset: VirtAddr,
+    frames: &mut SystemFrameAllocator<SYSTEM_MEMORY_RANGE_CAPACITY>,
+    input: &mut [u8],
+    out: &mut serial::Com1,
+    wait_frame: fn(
+        &mut phoenix_network::NetworkInterface<virtio_net::ActiveNet>,
+        &mut [u8],
+    ) -> usize,
+) -> virtio_net::ActiveNet {
+    // Host releases gate only after the previous TCP reset no-output proof.
+    // No new traffic can obscure that earlier negative assertion.
+    let gate_len = wait_frame(&mut interface, input);
+    assert_eq!(gate_len, 60);
+    assert_eq!(
+        &input[..14],
+        &[
+            0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5
+        ]
+    );
+    assert_eq!(&input[14..25], b"socket-gate");
+    assert!(input[25..60].iter().all(|b| *b == 0));
+    let mut socket_service = match phoenix_network::socket::Service::new(
+        interface, arp, peer_ip, peer_mac, 1000, 0x2601,
+    ) {
+        Ok(service) => service,
+        Err(_) => panic!("socket service binding"),
+    };
+    socket_abi_self_test(&mut socket_service, physical_memory_offset, frames);
+    let active_net = match socket_service.into_device() {
+        Ok(device) => device,
+        Err(_) => panic!("socket service still owns descriptors"),
+    };
+    // Keep adapter live until host has independently proven that owner cleanup
+    // generated no extra bytes. A socket EOF at device reset is not a frame.
+    let mut interface = phoenix_network::NetworkInterface::new(active_net);
+    let gate_len = wait_frame(&mut interface, input);
+    assert_eq!(gate_len, 60);
+    assert_eq!(
+        &input[..14],
+        &[
+            0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5
+        ]
+    );
+    assert_eq!(&input[14..24], b"socket-end");
+    assert!(input[24..60].iter().all(|b| *b == 0));
+    serial::line(out, "INFO", format_args!("socket final quiet gate: OK"));
+    interface.into_device()
 }
 
 /// Реальный CPL3 probe на том же работающем VirtIO-net; до штатного reset,

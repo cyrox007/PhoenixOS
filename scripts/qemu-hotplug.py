@@ -608,6 +608,89 @@ def exchange_dhcp_stage(connection, stage):
     print(f"DHCP host stage: OK stage={stage+1} tx={int(stage in outgoing)} rx=1",flush=True)
 
 
+DNS_MARKERS = [
+    "dns arp request sent: OK",
+    "dns query sent: OK",
+    "dns wrong peer rejected: OK",
+    "dns foreign id rejected: OK",
+    "dns question rejected: OK",
+    "dns truncated flag rejected: OK",
+    "dns compression rejected: OK",
+    "dns owner rejected: OK",
+    "dns answer accepted next query: OK",
+    "dns negative reply third query: OK",
+    "dns timeout late reply rejected: OK",
+]
+
+
+def dns_frame(to_host, ip_id, xid=0x3412, port=53000, source_port=53, mode="valid"):
+    """Local fixture, exact UDP bytes; no system resolver or network socket."""
+    guest, host = bytes.fromhex("525400123456"),bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192,0,2,1]),bytes([192,0,2,2])
+    qname=b"\x07example\x04test\x00"
+    if mode=="question":
+        qname=b"\x07foreign\x04test\x00"
+    question=qname+struct.pack("!HH",1,1)
+    if to_host:
+        data=struct.pack("!6H",xid,0x0100,1,0,0,0)+question
+        return udp_frame(guest,host,guest_ip,host_ip,ip_id,port,53,data)
+    flags=0x8180
+    count=2
+    if mode=="tc":
+        flags|=0x0200
+    if mode=="nxdomain":
+        flags|=3
+        count=0
+    data=struct.pack("!6H",xid,flags,1,count,0,0)+question
+    if count:
+        # Owner is compressed to question; second owner points to previously
+        # validated first compressed owner. Invalid modes each change one field.
+        first=len(data)
+        pointer=first if mode=="loop" else 20 if mode=="owner" else 12
+        data+=struct.pack("!HHHIH4s",0xc000|pointer,1,1,60,4,bytes([192,0,2,20]))
+        data+=struct.pack("!HHHIH4s",0xc000|first,1,1,120,4,bytes([192,0,2,21]))
+    return udp_frame(host,guest,host_ip,guest_ip,ip_id,source_port,port,data)
+
+
+def dns_end_gate():
+    return (bytes.fromhex("52540012345602000000000288b5")+b"dns-end").ljust(60,b"\x00")
+
+
+def exchange_dns_stage(connection, stage):
+    guest,host=bytes.fromhex("525400123456"),bytes.fromhex("020000000002")
+    guest_ip,host_ip=bytes([192,0,2,1]),bytes([192,0,2,2])
+    outgoing={
+        0:arp_frame(guest,guest_ip,bytes(6),host_ip,1),
+        1:dns_frame(True,0x2801),
+        8:dns_frame(True,0x2802,xid=0x3413,port=53001),
+        9:dns_frame(True,0x2803,xid=0x3414,port=53002),
+    }
+    incoming={
+        0:arp_frame(host,host_ip,guest,guest_ip,2),
+        1:dns_frame(False,0x4801,source_port=54),
+        2:dns_frame(False,0x4802,xid=0x3415),
+        3:dns_frame(False,0x4803,mode="question"),
+        4:dns_frame(False,0x4804,mode="tc"),
+        5:dns_frame(False,0x4805,mode="loop"),
+        6:dns_frame(False,0x4806,mode="owner"),
+        7:dns_frame(False,0x4807),
+        8:dns_frame(False,0x4808,xid=0x3413,port=53001,mode="nxdomain"),
+        9:dns_frame(False,0x4809,xid=0x3414,port=53002),
+        10:dns_end_gate(),
+    }
+    if stage in outgoing:
+        expect_net_frame(connection,outgoing[stage],DNS_MARKERS[stage])
+    else:
+        import select
+        if select.select([connection],[],[],0.1)[0]:
+            sample=connection.recv(4,socket.MSG_PEEK)
+            if not sample:
+                raise RuntimeError("DNS: EOF до разрешения gate")
+            raise RuntimeError(f"DNS: неожиданный TX prefix={sample.hex()}")
+    send_net_frame(connection,incoming[stage])
+    print(f"DNS host stage: OK stage={stage+1} tx={int(stage in outgoing)} rx=1",flush=True)
+
+
 def main():
     if len(sys.argv) != 5:
         raise SystemExit("Применение: qemu-hotplug.py <образ> <OVMF_CODE> <OVMF_VARS> <журнал>")
@@ -641,6 +724,7 @@ def main():
         tcp_stage = 0
         socket_stage = 0
         dhcp_stage = 0
+        dns_stage = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -757,6 +841,11 @@ def main():
                             raise RuntimeError("DHCP: нарушение порядка этапов")
                         exchange_dhcp_stage(net_host,dhcp_stage)
                         dhcp_stage+=1
+                    if any(marker in line for marker in DNS_MARKERS):
+                        if dhcp_stage!=len(DHCP_MARKERS) or dns_stage>=len(DNS_MARKERS) or DNS_MARKERS[dns_stage] not in line:
+                            raise RuntimeError("DNS: нарушение порядка этапов")
+                        exchange_dns_stage(net_host,dns_stage)
+                        dns_stage+=1
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -884,8 +973,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or dhcp_stage != len(DHCP_MARKERS):
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3 и DHCP обмена")
+            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or dhcp_stage != len(DHCP_MARKERS) or dns_stage != len(DNS_MARKERS):
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3, DHCP и DNS обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

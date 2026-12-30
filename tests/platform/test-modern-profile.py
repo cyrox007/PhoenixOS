@@ -315,6 +315,52 @@ class ModernProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
                 QEMU.exchange_dhcp_stage(host,8)
 
+    def test_host_dns_exact_transcript(self):
+        guest,host=bytes.fromhex("525400123456"),bytes.fromhex("020000000002")
+        guest_ip,host_ip=bytes([192,0,2,1]),bytes([192,0,2,2])
+        tx={0:QEMU.arp_frame(guest,guest_ip,bytes(6),host_ip,1),1:QEMU.dns_frame(True,0x2801),
+            8:QEMU.dns_frame(True,0x2802,xid=0x3413,port=53001),
+            9:QEMU.dns_frame(True,0x2803,xid=0x3414,port=53002)}
+        rx=[QEMU.arp_frame(host,host_ip,guest,guest_ip,2),
+            QEMU.dns_frame(False,0x4801,source_port=54),QEMU.dns_frame(False,0x4802,xid=0x3415),
+            QEMU.dns_frame(False,0x4803,mode="question"),QEMU.dns_frame(False,0x4804,mode="tc"),
+            QEMU.dns_frame(False,0x4805,mode="loop"),QEMU.dns_frame(False,0x4806,mode="owner"),
+            QEMU.dns_frame(False,0x4807),QEMU.dns_frame(False,0x4808,xid=0x3413,port=53001,mode="nxdomain"),
+            QEMU.dns_frame(False,0x4809,xid=0x3414,port=53002),QEMU.dns_end_gate()]
+        a,b=socket.socketpair()
+        with a,b:
+            a.settimeout(1);b.settimeout(1)
+            for stage in range(len(QEMU.DNS_MARKERS)):
+                if stage in tx:
+                    f=tx[stage]
+                    if stage:
+                        self.assertEqual(f[:6],host)
+                        self.assertEqual(f[26:34],guest_ip+host_ip)
+                        self.assertEqual(struct.unpack("!HH",f[34:38]),(53000 if stage==1 else 53001 if stage==8 else 53002,53))
+                        self.assertEqual(QEMU.internet_checksum(f[14:34]),0)
+                        pseudo=f[26:34]+struct.pack("!BBH",0,17,len(f)-34)
+                        self.assertEqual(QEMU.internet_checksum(pseudo+f[34:]),0)
+                        self.assertEqual(f[44:54],struct.pack("!5H",0x0100,1,0,0,0))
+                        self.assertEqual(f[54:],b"\x07example\x04test\x00\x00\x01\x00\x01")
+                    QEMU.send_net_frame(b,f)
+                QEMU.exchange_dns_stage(a,stage)
+                QEMU.expect_net_frame(b,rx[stage],"fixture DNS RX")
+            self.assertEqual((len(tx),len(rx)),(4,11))
+            # The valid reply has two complete A entries with compressed owner.
+            data=rx[7][42:]
+            self.assertEqual(data[30:32],b"\xc0\x0c")
+            self.assertEqual(data[46:48],b"\xc0\x1e")
+            self.assertEqual(data[42:46],bytes([192,0,2,20]))
+            self.assertEqual(data[58:62],bytes([192,0,2,21]))
+            QEMU.send_net_frame(b,tx[1])
+            with self.assertRaisesRegex(RuntimeError,"неожиданный TX prefix="):
+                QEMU.exchange_dns_stage(a,10)
+        a,b=socket.socketpair()
+        with a:
+            b.close()
+            with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
+                QEMU.exchange_dns_stage(a,10)
+
     def test_pflash_required_for_both_firmware_regions(self):
         missing = list(self.arguments)
         index = next(

@@ -978,6 +978,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         wait_icmp_frame,
     );
     active_net = dhcp_virtual_probe(active_net, &mut icmp_frame, &mut out, wait_icmp_frame);
+    active_net = dns_virtual_probe(active_net, &mut icmp_frame, &mut out, wait_icmp_frame);
     let mut completed = false;
     for _ in 0..120_000_000_u32 {
         if active_net
@@ -998,7 +999,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         "INFO",
         format_args!(
-            "virtio net shutdown: OK pages={returned} tx=40 rx=47 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 dhcp=1 invalid_rx=9 wrong_port=1"
+            "virtio net shutdown: OK pages={returned} tx=44 rx=58 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 dhcp=1 dns=1 invalid_rx=16 wrong_port=1"
         ),
     );
 
@@ -3288,6 +3289,153 @@ fn dhcp_virtual_probe(
     assert_eq!(&input[14..22], b"dhcp-end");
     assert!(input[22..60].iter().all(|b| *b == 0));
     serial::line(out, "INFO", format_args!("dhcp final quiet gate: OK"));
+    interface.into_device()
+}
+
+/// DNS A lookup through the same virtual Ethernet and existing ARP/UDP.
+/// Static TEST-NET pair is deliberately separate from the DHCP lease value:
+/// DHCP has not configured the interface. Release this stack before NVMe.
+#[inline(never)]
+fn dns_virtual_probe(
+    device: virtio_net::ActiveNet,
+    input: &mut [u8],
+    out: &mut serial::Com1,
+    wait_frame: fn(
+        &mut phoenix_network::NetworkInterface<virtio_net::ActiveNet>,
+        &mut [u8],
+    ) -> usize,
+) -> virtio_net::ActiveNet {
+    use core::num::NonZeroU16;
+    use phoenix_network::{
+        MacAddress, NetworkInterface,
+        arp::{Ipv4Address, ReceiveOutcome, Resolution, Resolver},
+        dns::{Address, Client, Error, Name, State, TIMEOUT_MS},
+        udp,
+    };
+    let mut interface = NetworkInterface::new(device);
+    let local_mac = interface.info().mac_address();
+    let local_ip = Ipv4Address::new([192, 0, 2, 1]).unwrap();
+    let server = Ipv4Address::new([192, 0, 2, 2]).unwrap();
+    let server_mac = MacAddress::new([2, 0, 0, 0, 0, 2]).unwrap();
+    let mut arp = Resolver::<2>::new(local_ip, local_mac);
+    let mut scratch = udp::Scratch::new();
+    let mut arp_scratch = [0; 60];
+    let name = Name::from_ascii("example.test").unwrap();
+    let new_client = |port, id, now| {
+        Client::new(
+            local_ip,
+            local_mac,
+            NonZeroU16::new(port).unwrap(),
+            server,
+            server_mac,
+            name,
+            NonZeroU16::new(id).unwrap(),
+            now,
+        )
+        .unwrap()
+    };
+    let mut client = new_client(53000, 0x3412, 0);
+    assert_eq!(
+        client.send(&mut interface, &mut arp, 0, 0x2801, &mut scratch),
+        Ok(udp::SendOutcome::Arp(Resolution::RequestSent))
+    );
+    serial::line(out, "INFO", format_args!("dns arp request sent: OK"));
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(
+        arp.handle_frame(&mut interface, &input[..len], 1, &mut arp_scratch),
+        Ok(ReceiveOutcome::Resolved {
+            ip: server,
+            mac: server_mac
+        })
+    );
+    assert_eq!(
+        client.send(&mut interface, &mut arp, 2, 0x2801, &mut scratch),
+        Ok(udp::SendOutcome::Sent)
+    );
+    serial::line(out, "INFO", format_args!("dns query sent: OK"));
+    for (time, error, marker) in [
+        (3, Error::WrongPeer, "dns wrong peer rejected: OK"),
+        (4, Error::Transaction, "dns foreign id rejected: OK"),
+        (5, Error::Question, "dns question rejected: OK"),
+        (6, Error::Header, "dns truncated flag rejected: OK"),
+        (7, Error::Compression, "dns compression rejected: OK"),
+        (8, Error::Answer, "dns owner rejected: OK"),
+    ] {
+        let len = wait_frame(&mut interface, input);
+        assert_eq!(client.receive(&input[..len], time), Err(error));
+        assert_eq!(client.state(), State::Waiting);
+        serial::line(out, "INFO", format_args!("{marker}"));
+    }
+    let len = wait_frame(&mut interface, input);
+    let answer = client
+        .receive(&input[..len], 9)
+        .expect("DNS exact compressed answer");
+    let mut addresses = answer.addresses();
+    assert_eq!(
+        addresses.next(),
+        Some(Address {
+            ip: Ipv4Address::new([192, 0, 2, 20]).unwrap(),
+            ttl_seconds: 60
+        })
+    );
+    assert_eq!(
+        addresses.next(),
+        Some(Address {
+            ip: Ipv4Address::new([192, 0, 2, 21]).unwrap(),
+            ttl_seconds: 120
+        })
+    );
+    assert_eq!(addresses.next(), None);
+    assert_eq!(client.state(), State::Complete);
+    let mut second = new_client(53001, 0x3413, 10);
+    assert_eq!(
+        second.send(&mut interface, &mut arp, 10, 0x2802, &mut scratch),
+        Ok(udp::SendOutcome::Sent)
+    );
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dns answer accepted next query: OK"),
+    );
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(
+        second.receive(&input[..len], 11),
+        Err(Error::ResponseCode(3))
+    );
+    assert_eq!(second.state(), State::Failed);
+    let mut third = new_client(53002, 0x3414, 12);
+    assert_eq!(
+        third.send(&mut interface, &mut arp, 12, 0x2803, &mut scratch),
+        Ok(udp::SendOutcome::Sent)
+    );
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dns negative reply third query: OK"),
+    );
+    assert_eq!(third.advance(12 + TIMEOUT_MS), Err(Error::Timeout));
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(
+        third.receive(&input[..len], 12 + TIMEOUT_MS),
+        Err(Error::State)
+    );
+    assert_eq!(third.state(), State::TimedOut);
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dns timeout late reply rejected: OK"),
+    );
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(len, 60);
+    assert_eq!(
+        &input[..14],
+        &[
+            0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5
+        ]
+    );
+    assert_eq!(&input[14..21], b"dns-end");
+    assert!(input[21..60].iter().all(|b| *b == 0));
+    serial::line(out, "INFO", format_args!("dns final quiet gate: OK"));
     interface.into_device()
 }
 

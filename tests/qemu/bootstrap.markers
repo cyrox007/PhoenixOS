@@ -53,7 +53,19 @@ dhcp substituted address rejected: OK
 dhcp lease expired fresh discover: OK
 dhcp timeout late reply rejected: OK
 dhcp final quiet gate: OK
-virtio net shutdown: OK pages=8 tx=40 rx=47 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 dhcp=1 invalid_rx=9 wrong_port=1
+dns arp request sent: OK
+dns query sent: OK
+dns wrong peer rejected: OK
+dns foreign id rejected: OK
+dns question rejected: OK
+dns truncated flag rejected: OK
+dns compression rejected: OK
+dns owner rejected: OK
+dns answer accepted next query: OK
+dns negative reply third query: OK
+dns timeout late reply rejected: OK
+dns final quiet gate: OK
+virtio net shutdown: OK pages=8 tx=44 rx=58 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 dhcp=1 dns=1 invalid_rx=16 wrong_port=1
 reference edu driver: OK
 reference edu irq dma: OK
 graphics profile discovery: OK profile=virtio-gpu vendor=1af4 id=1050

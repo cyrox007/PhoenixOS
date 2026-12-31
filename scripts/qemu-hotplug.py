@@ -549,6 +549,22 @@ def exchange_loopback_quiet(connection):
     print("loopback host quiet: OK tx=0 gate=1",flush=True)
 
 
+def netconsole_end_gate():
+    return (bytes.fromhex("52540012345602000000000288b5")+b"netcfg-end").ljust(60,b"\x00")
+
+
+def exchange_netconsole_quiet(connection):
+    # All real local phxsh operations finished; no external traffic allowed.
+    import select
+    if select.select([connection],[],[],0.1)[0]:
+        sample=connection.recv(4,socket.MSG_PEEK)
+        if not sample:
+            raise RuntimeError("network console: EOF до разрешения gate")
+        raise RuntimeError(f"network console: неожиданный TX prefix={sample.hex()}")
+    send_net_frame(connection,netconsole_end_gate())
+    print("network console host quiet: OK tx=0 gate=1",flush=True)
+
+
 DHCP_MARKERS = [
     "dhcp discover sent: OK",
     "dhcp foreign xid rejected: OK",
@@ -741,6 +757,7 @@ def main():
         tcp_stage = 0
         socket_stage = 0
         loopback_stage = 0
+        netconsole_stage = 0
         dhcp_stage = 0
         dns_stage = 0
         monitor = Qmp(path)
@@ -859,8 +876,13 @@ def main():
                             raise RuntimeError("loopback: нарушение порядка этапов")
                         exchange_loopback_quiet(net_host)
                         loopback_stage=1
+                    if "network console CPL3 config restored: OK" in line:
+                        if loopback_stage!=1 or netconsole_stage!=0:
+                            raise RuntimeError("network console: нарушение порядка этапов")
+                        exchange_netconsole_quiet(net_host)
+                        netconsole_stage=1
                     if any(marker in line for marker in DHCP_MARKERS):
-                        if socket_stage!=len(SOCKET_MARKERS) or loopback_stage!=1 or dhcp_stage>=len(DHCP_MARKERS) or DHCP_MARKERS[dhcp_stage] not in line:
+                        if socket_stage!=len(SOCKET_MARKERS) or loopback_stage!=1 or netconsole_stage!=1 or dhcp_stage>=len(DHCP_MARKERS) or DHCP_MARKERS[dhcp_stage] not in line:
                             raise RuntimeError("DHCP: нарушение порядка этапов")
                         exchange_dhcp_stage(net_host,dhcp_stage)
                         dhcp_stage+=1
@@ -996,8 +1018,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or loopback_stage != 1 or dhcp_stage != len(DHCP_MARKERS) or dns_stage != len(DNS_MARKERS):
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3, loopback, DHCP и DNS обмена")
+            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or loopback_stage != 1 or netconsole_stage != 1 or dhcp_stage != len(DHCP_MARKERS) or dns_stage != len(DNS_MARKERS):
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3, loopback, network console, DHCP и DNS обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

@@ -22,6 +22,48 @@ pub const SYSCALL_SOCKET_ACCEPT: u64 = 0x144;
 pub const SYSCALL_SOCKET_SEND: u64 = 0x145;
 pub const SYSCALL_SOCKET_RECV: u64 = 0x146;
 pub const SYSCALL_SOCKET_CLOSE: u64 = 0x147;
+/// Local bounded network control, register-only. Does not expose remote
+/// address/route mutation; requires a separate network-config capability.
+pub const SYSCALL_NETWORK_CONTROL: u64 = 0x148;
+pub const NETWORK_GET_STATUS: u64 = 0;
+pub const NETWORK_GET_LOCAL_IPV4: u64 = 1;
+pub const NETWORK_GET_PEER_IPV4: u64 = 2;
+pub const NETWORK_SET_LOOPBACK: u64 = 3;
+pub const NETWORK_STATUS_LOOPBACK_ENABLED: u64 = 1;
+pub const NETWORK_STATUS_LINK_SHIFT: u32 = 1;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkLinkState {
+    Unknown,
+    Down,
+    Up,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkConsoleStatus {
+    pub loopback_enabled: bool,
+    pub link: NetworkLinkState,
+    pub local_ipv4: [u8; 4],
+    pub peer_ipv4: [u8; 4],
+}
+impl NetworkConsoleStatus {
+    pub const fn decode(flags: u64, local: u64, peer: u64) -> Option<Self> {
+        if flags & !7 != 0 || local > u32::MAX as u64 || peer > u32::MAX as u64 {
+            return None;
+        }
+        let link = match flags >> NETWORK_STATUS_LINK_SHIFT {
+            0 => NetworkLinkState::Unknown,
+            1 => NetworkLinkState::Down,
+            2 => NetworkLinkState::Up,
+            _ => return None,
+        };
+        Some(Self {
+            loopback_enabled: flags & NETWORK_STATUS_LOOPBACK_ENABLED != 0,
+            link,
+            local_ipv4: (local as u32).to_be_bytes(),
+            peer_ipv4: (peer as u32).to_be_bytes(),
+        })
+    }
+}
+
 pub const SOCKET_DATAGRAM: u64 = 1;
 pub const SOCKET_STREAM: u64 = 2;
 pub const SOCKET_MAX_BUFFER: u64 = 512;
@@ -584,6 +626,12 @@ impl SyscallRequest {
         Self::new(SYSCALL_INPUT_READ, arguments.registers())
     }
 
+    pub const fn network_control(capability: PackedCapabilityHandle, op: u64, value: u64) -> Self {
+        Self::new(
+            SYSCALL_NETWORK_CONTROL,
+            [capability.raw(), op, value, 0, 0, 0],
+        )
+    }
     pub const fn socket_create(capability: PackedCapabilityHandle, kind: u64) -> Self {
         Self::new(SYSCALL_SOCKET_CREATE, [capability.raw(), kind, 0, 0, 0, 0])
     }
@@ -682,6 +730,31 @@ impl SyscallStatus {
 mod tests {
     use super::*;
 
+    #[test]
+    fn network_control_register_contract_and_status_decode() {
+        let c = PackedCapabilityHandle::new(1, 2);
+        let request = SyscallRequest::network_control(c, NETWORK_SET_LOOPBACK, 1);
+        assert_eq!(request.number, 0x148);
+        assert_eq!(request.arguments, [c.raw(), 3, 1, 0, 0, 0]);
+        let s = NetworkConsoleStatus::decode(
+            5,
+            socket_ipv4([192, 0, 2, 1]),
+            socket_ipv4([192, 0, 2, 2]),
+        )
+        .unwrap();
+        assert!(s.loopback_enabled);
+        assert_eq!(s.link, NetworkLinkState::Up);
+        assert_eq!(s.local_ipv4, [192, 0, 2, 1]);
+        assert_eq!(s.peer_ipv4, [192, 0, 2, 2]);
+        assert!(NetworkConsoleStatus::decode(6, 0, 0).is_none());
+        assert!(NetworkConsoleStatus::decode(8, 0, 0).is_none());
+        assert!(NetworkConsoleStatus::decode(1, u64::MAX, 0).is_none());
+        assert!(
+            !NetworkConsoleStatus::decode(2, 0, 0)
+                .unwrap()
+                .loopback_enabled
+        );
+    }
     #[test]
     fn native_socket_handle_namespace_and_register_contract() {
         let h = PackedSocketDescriptor::new(1, 2).unwrap();

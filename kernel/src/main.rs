@@ -998,7 +998,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         "INFO",
         format_args!(
-            "virtio net shutdown: OK pages={returned} tx=44 rx=59 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 dhcp=1 dns=1 invalid_rx=16 wrong_port=1"
+            "virtio net shutdown: OK pages={returned} tx=44 rx=60 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 invalid_rx=16 wrong_port=1"
         ),
     );
 
@@ -3159,6 +3159,7 @@ fn socket_virtual_probe(
     };
     socket_abi_self_test(&mut socket_service, physical_memory_offset, frames);
     socket_loopback_self_test(&mut socket_service, physical_memory_offset, frames);
+    network_console_self_test(&mut socket_service, physical_memory_offset, frames);
     let active_net = match socket_service.into_device() {
         Ok(device) => device,
         Err(_) => panic!("socket service still owns descriptors"),
@@ -3189,6 +3190,21 @@ fn socket_virtual_probe(
     assert_eq!(&input[14..22], b"loop-end");
     assert!(input[22..60].iter().all(|b| *b == 0));
     serial::line(out, "INFO", format_args!("loopback final quiet gate: OK"));
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(len, 60);
+    assert_eq!(
+        &input[..14],
+        &[
+            0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5
+        ]
+    );
+    assert_eq!(&input[14..24], b"netcfg-end");
+    assert!(input[24..60].iter().all(|b| *b == 0));
+    serial::line(
+        out,
+        "INFO",
+        format_args!("network console final quiet gate: OK"),
+    );
     interface.into_device()
 }
 
@@ -3514,6 +3530,48 @@ fn run_socket_cpl3_probe(
     handles: &[u64],
     expected_remaining: usize,
 ) {
+    run_network_cpl3_program(
+        service,
+        physical_memory_offset,
+        frames,
+        owner,
+        NetworkCpl3Program::Smoke {
+            mode,
+            include_cap,
+            handles,
+        },
+        expected_remaining,
+    );
+}
+#[derive(Clone, Copy)]
+enum NetworkConsoleGrant {
+    SocketOnly,
+    ReadOnly,
+    ReadWrite,
+}
+#[derive(Clone, Copy)]
+enum NetworkCpl3Program<'a> {
+    Smoke {
+        mode: &'a [u8],
+        include_cap: bool,
+        handles: &'a [u64],
+    },
+    Shell {
+        command: &'a [u8],
+        grant: NetworkConsoleGrant,
+        expected_exit: u64,
+    },
+}
+
+#[inline(never)]
+fn run_network_cpl3_program(
+    service: &mut arch::x86_64::syscall::KernelSocketService,
+    physical_memory_offset: VirtAddr,
+    frames: &mut SystemFrameAllocator<SYSTEM_MEMORY_RANGE_CAPACITY>,
+    owner: phoenix_process::ProcessId,
+    program: NetworkCpl3Program<'_>,
+    expected_remaining: usize,
+) {
     use phoenix_capability::{Capability, ObjectId, ObjectKind, Rights};
     use phoenix_process::{
         AddressSpaceId, MemoryPermissions, ProcessCapabilitySet, RegionKind, VirtualRegion,
@@ -3539,8 +3597,37 @@ fn run_socket_cpl3_probe(
         )
     }
     .expect("socket process space");
-    let loaded = elf_user_loader::load_elf(USERSPACE_SMOKE_ELF, &mut space, frames)
-        .expect("socket probe ELF");
+    let (image, object, rights, expected_exit) = match program {
+        NetworkCpl3Program::Smoke { .. } => (
+            USERSPACE_SMOKE_ELF,
+            arch::x86_64::syscall::SOCKET_CAPABILITY_OBJECT,
+            Rights::READ.union(Rights::WRITE),
+            arch::x86_64::syscall::USER_SELF_TEST_SUCCESS,
+        ),
+        NetworkCpl3Program::Shell {
+            grant,
+            expected_exit,
+            ..
+        } => {
+            let (object, rights) = match grant {
+                NetworkConsoleGrant::SocketOnly => (
+                    arch::x86_64::syscall::SOCKET_CAPABILITY_OBJECT,
+                    Rights::READ.union(Rights::WRITE),
+                ),
+                NetworkConsoleGrant::ReadOnly => (
+                    arch::x86_64::syscall::NETWORK_CONFIG_CAPABILITY_OBJECT,
+                    Rights::READ,
+                ),
+                NetworkConsoleGrant::ReadWrite => (
+                    arch::x86_64::syscall::NETWORK_CONFIG_CAPABILITY_OBJECT,
+                    Rights::READ.union(Rights::WRITE),
+                ),
+            };
+            (USERSPACE_SHELL_ELF, object, rights, expected_exit)
+        }
+    };
+    let loaded =
+        elf_user_loader::load_elf(image, &mut space, frames).expect("network CPL3 probe ELF");
     space
         .map_region(
             VirtualRegion::new(
@@ -3557,31 +3644,71 @@ fn run_socket_cpl3_probe(
         ProcessCapabilitySet::<{ arch::x86_64::syscall::PROCESS_CAPABILITY_CAPACITY }>::new(owner);
     let capability = caps
         .insert(Capability {
-            object: ObjectId(arch::x86_64::syscall::SOCKET_CAPABILITY_OBJECT),
+            object: ObjectId(object),
             kind: ObjectKind::Device,
-            rights: Rights::READ.union(Rights::WRITE),
+            rights,
         })
         .unwrap();
     let cap = hex(PackedCapabilityHandle::new(capability.slot, capability.generation).raw());
     let mut extra_hex = [[0; 16]; 3];
-    assert!(handles.len() <= extra_hex.len());
-    for (entry, handle) in extra_hex.iter_mut().zip(handles) {
-        *entry = hex(*handle);
-    }
     let mut args: [&[u8]; 5] = [&[]; 5];
-    args[0] = mode;
     let mut argc = 1;
-    if include_cap {
-        args[argc] = &cap;
-        argc += 1;
-    }
-    for entry in &extra_hex[..handles.len()] {
-        args[argc] = entry;
-        argc += 1;
+    let mut envc = 0;
+    let mut env_text = [0; 39];
+    let env_vector = STACK + 0x180;
+    let env_data = STACK + 0x400;
+    match program {
+        NetworkCpl3Program::Smoke {
+            mode,
+            include_cap,
+            handles,
+        } => {
+            assert!(handles.len() <= extra_hex.len());
+            for (entry, handle) in extra_hex.iter_mut().zip(handles) {
+                *entry = hex(*handle);
+            }
+            args[0] = mode;
+            if include_cap {
+                args[argc] = &cap;
+                argc += 1;
+            }
+            for entry in &extra_hex[..handles.len()] {
+                args[argc] = entry;
+                argc += 1;
+            }
+        }
+        NetworkCpl3Program::Shell { command, .. } => {
+            assert!(command.len() <= 32);
+            args[0] = b"phxsh";
+            args[1] = b"-c";
+            args[2] = command;
+            argc = 3;
+            let prefix = b"PHOENIX_NET_CONFIG_CAP=";
+            assert_eq!(prefix.len() + cap.len(), env_text.len());
+            env_text[..prefix.len()].copy_from_slice(prefix);
+            env_text[prefix.len()..].copy_from_slice(&cap);
+            space
+                .write_user_bytes(VirtAddr::new(env_data), &env_text)
+                .unwrap();
+            let entry = ProcessStartString::new(env_data, env_text.len() as u64);
+            space
+                .write_user_bytes(VirtAddr::new(env_vector), &entry.address.to_le_bytes())
+                .unwrap();
+            space
+                .write_user_bytes(VirtAddr::new(env_vector + 8), &entry.length.to_le_bytes())
+                .unwrap();
+            envc = 1;
+        }
     }
     let args = &args[..argc];
     let vector = STACK + 0x100;
-    let info = ProcessStartInfo::new(args.len() as u64, vector, 0, 0).unwrap();
+    let info = ProcessStartInfo::new(
+        args.len() as u64,
+        vector,
+        envc,
+        if envc == 0 { 0 } else { env_vector },
+    )
+    .unwrap();
     for (i, word) in info.words().iter().enumerate() {
         space
             .write_user_bytes(VirtAddr::new(STACK + i as u64 * 8), &word.to_le_bytes())
@@ -3632,12 +3759,7 @@ fn run_socket_cpl3_probe(
         drop(process_guard);
         result
     });
-    assert_eq!(
-        result,
-        Ok(arch::x86_64::syscall::USER_SELF_TEST_SUCCESS),
-        "socket CPL3 owner {}",
-        owner.0
-    );
+    assert_eq!(result, Ok(expected_exit), "network CPL3 owner {}", owner.0);
     space.destroy(frames).unwrap();
     assert_eq!(frames.free_frames(), before);
 }
@@ -3709,6 +3831,162 @@ fn socket_loopback_self_test(
     assert_eq!(service.count(), 0);
     serial::emergency(format_args!(
         "[INFO] loopback CPL3 owner delivery cleanup: OK\n"
+    ));
+}
+
+/// Local phxsh configuration proof on the existing live socket service.
+/// No real interface settings or external traffic; restore software route on.
+#[inline(never)]
+fn network_console_self_test(
+    service: &mut arch::x86_64::syscall::KernelSocketService,
+    offset: VirtAddr,
+    frames: &mut SystemFrameAllocator<SYSTEM_MEMORY_RANGE_CAPACITY>,
+) {
+    use core::num::NonZeroU16;
+    use phoenix_network::socket::Kind;
+    use phoenix_process::ProcessId;
+    let mut id = 710_u64;
+    let mut shell = |service: &mut arch::x86_64::syscall::KernelSocketService,
+                     frames: &mut SystemFrameAllocator<SYSTEM_MEMORY_RANGE_CAPACITY>,
+                     command: &[u8],
+                     grant,
+                     expected_exit,
+                     remaining| {
+        id += 1;
+        run_network_cpl3_program(
+            service,
+            offset,
+            frames,
+            ProcessId(id),
+            NetworkCpl3Program::Shell {
+                command,
+                grant,
+                expected_exit,
+            },
+            remaining,
+        );
+    };
+    assert!(service.loopback_enabled());
+    shell(
+        service,
+        frames,
+        b"net status",
+        NetworkConsoleGrant::ReadOnly,
+        0,
+        0,
+    );
+    shell(
+        service,
+        frames,
+        b"net loopback off",
+        NetworkConsoleGrant::SocketOnly,
+        1,
+        0,
+    );
+    assert!(service.loopback_enabled());
+    serial::emergency(format_args!(
+        "[INFO] network console socket cap denied: OK\n"
+    ));
+    shell(
+        service,
+        frames,
+        b"net loopback off",
+        NetworkConsoleGrant::ReadOnly,
+        1,
+        0,
+    );
+    assert!(service.loopback_enabled());
+    serial::emergency(format_args!(
+        "[INFO] network console readonly cap denied: OK\n"
+    ));
+    shell(
+        service,
+        frames,
+        b"net loopback maybe",
+        NetworkConsoleGrant::ReadWrite,
+        2,
+        0,
+    );
+    assert!(service.loopback_enabled());
+    let busy = service.create(799, Kind::Datagram).unwrap();
+    let port = NonZeroU16::new(9900).unwrap();
+    service.bind(799, busy, port).unwrap();
+    service.connect_loopback(799, busy, port).unwrap();
+    assert_eq!(service.send(799, busy, b"busy", 6), Ok(4));
+    shell(
+        service,
+        frames,
+        b"net loopback off",
+        NetworkConsoleGrant::ReadWrite,
+        1,
+        1,
+    );
+    assert!(service.loopback_enabled());
+    let mut buf = [0; 4];
+    assert_eq!(service.peek(799, busy, &mut buf, 6), Ok(4));
+    assert_eq!(&buf, b"busy");
+    service.consume(799, busy, 4).unwrap();
+    service.close(799, busy, 6).unwrap();
+    serial::emergency(format_args!("[INFO] network console busy retained: OK\n"));
+    shell(
+        service,
+        frames,
+        b"net loopback off",
+        NetworkConsoleGrant::ReadWrite,
+        0,
+        0,
+    );
+    assert!(!service.loopback_enabled());
+    shell(
+        service,
+        frames,
+        b"net status",
+        NetworkConsoleGrant::ReadOnly,
+        0,
+        0,
+    );
+    run_socket_cpl3_probe(
+        service,
+        offset,
+        frames,
+        ProcessId(720),
+        b"--net-disabled",
+        true,
+        &[],
+        0,
+    );
+    assert!(!service.loopback_enabled());
+    shell(
+        service,
+        frames,
+        b"net loopback on",
+        NetworkConsoleGrant::ReadWrite,
+        0,
+        0,
+    );
+    assert!(service.loopback_enabled());
+    shell(
+        service,
+        frames,
+        b"net status",
+        NetworkConsoleGrant::ReadOnly,
+        0,
+        0,
+    );
+    run_socket_cpl3_probe(
+        service,
+        offset,
+        frames,
+        ProcessId(721),
+        b"--net-restored",
+        true,
+        &[],
+        0,
+    );
+    assert_eq!(service.count(), 0);
+    assert!(service.loopback_enabled());
+    serial::emergency(format_args!(
+        "[INFO] network console CPL3 config restored: OK\n"
     ));
 }
 

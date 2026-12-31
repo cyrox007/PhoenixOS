@@ -73,6 +73,14 @@ PhoenixRuntimeCallResult phoenix_file_poll(
 #define PHOENIX_SOCKET_DATAGRAM UINT64_C(1)
 #define PHOENIX_SOCKET_STREAM UINT64_C(2)
 #define PHOENIX_SOCKET_MAX_BUFFER UINT64_C(512)
+#define PHOENIX_NETWORK_GET_STATUS UINT64_C(0)
+#define PHOENIX_NETWORK_GET_LOCAL_IPV4 UINT64_C(1)
+#define PHOENIX_NETWORK_GET_PEER_IPV4 UINT64_C(2)
+#define PHOENIX_NETWORK_SET_LOOPBACK UINT64_C(3)
+#define PHOENIX_NETWORK_STATUS_LOOPBACK_ENABLED UINT64_C(1)
+#define PHOENIX_NETWORK_STATUS_LINK_SHIFT UINT64_C(1)
+PhoenixRuntimeCallResult phoenix_network_control(uint64_t capability, uint64_t operation, uint64_t value);
+
 PhoenixRuntimeCallResult phoenix_socket_create(uint64_t capability, uint64_t kind);
 PhoenixRuntimeCallResult phoenix_socket_bind(uint64_t handle, uint64_t port);
 PhoenixRuntimeCallResult phoenix_socket_connect(uint64_t handle, uint64_t ip, uint64_t port);

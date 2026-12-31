@@ -8,7 +8,7 @@
 
 **QEMU.** В существующем KVM boot и закрытой UNIX socketpair последовательно остаются raw10/ARP2/ICMP2/UDP2. Новый независимый Python host fixture сверяет байты TCP, checksum и state-specific sequence/ACK. 13 этапов, active handshake/данные 9/8 B, duplicate data ACK, плохой checksum, gap, future ACK и неверный RST, FIN/TIME_WAIT/repeated FIN, затем passive handshake и точный RST без ответа. Хост SYN включает MSS. Подтверждены 11 TCP TX/12 RX, общий счётчик 27 TX/31 RX, 8 DMA pages возвращены. Локальная проверка не подменяет KVM.
 
-Stacked base #367 ce12b80f зависит от #366/#365/#364. Три PR triggers расширены точным base feat/udp-datagrams-0-4, существующие jobs/push/KVM-only guards прежние. После принятия предков и переноса на develop убрать временные условия, повторить CI. Программный статус 5/11 только в проверенной stacked-ветке: базовый локальный виртуальный UDP/TCP принят. Универсальный стек и системный интерфейс сокетов не подтверждены. Develop не изменён; физический DMA 15/17 неизменён.
+Исторически stacked base #367 ce12b80f зависел от #366/#365/#364. Предки #364–367 приняты и слиты; #368 теперь на develop cbfca9a6, временные три PR base triggers удалены, jobs/push/KVM-only guards прежние. Требуется новый CI для R01. Программный статус 5/11 относится только к предыдущей принятой виртуальной проверке; R01 ещё не принят. Универсальный стек и системный интерфейс сокетов не подтверждены. #368 не слит; физический DMA 15/17 неизменён.
 
 **Приёмка:** [официальный KVM/CI №52852339062](https://github.com/cyrox007/PhoenixOS/actions/runs/52852339062/job/163612852598) на `0f70292f`: реальные 13 host stages, active/passive handshake с входящим MSS, данные 9/8 B, дубликат ACK без повторной доставки, bad checksum (stage5 tx=0), gap/future ACK/wrong RST, FIN/TIME_WAIT/repeated FIN и точный peer RST (stage13 tx=0 rx=0); `virtio net shutdown: OK pages=8 tx=27 rx=31 wrap=1 arp=2 icmp=2 udp=2 tcp=2 invalid_rx=3 wrong_port=1`. IOMMU №52852338994 и IVRS №52852339077 успешны; прежние 10 raw кадров, ARP/ICMP/UDP, обычная загрузка, три пассивные диагностики с `authorized=false` сохранены. Локально 576/576 Rust, 50/50 network, 10 platform suites, host fixture12/12, полный UEFI. Приёмка только ограниченного локального профиля, не произвольных TCP-сеансов внешней сети.
 
@@ -32,5 +32,6 @@ Event::Ack без повторного PeerClosed/Data, прежний deadline 
 ещё не закрывает, новый 60010 закрывает. Host stage count прежние
 13, TCP 11TX/12RX, всего 27TX/31RX и 8 DMA pages; прежний полный
 boot/диагностики обязательны. До нового exact hosted KVM это локальная
-R01 проверка, не новая принятая ревизия. Ранее опубликованная #368
-и её потомки остаются на старом HEAD до согласованной интеграции.
+R01 проверка, не новая принятая ревизия. #368 обновлён на develop; потомки пока остаются на прежних HEAD
+до согласованной интеграции. R01 требует повторного независимого ревью
+после полной новой CI.

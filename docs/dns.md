@@ -78,9 +78,6 @@ ELF (не прямого release kernel) показало: постоянная 
 Guarded stack 256 KiB и NVMe не менялись. Полная фактическая загрузка
 R01 успешно завершилась без ослабления проверок.
 
-Общий минимальный виртуальный критерий DHCPv4/DNS подтверждён в прежней
-stacked-проверке #371: **6/11 в develop, кандидат 7/11 только после
-новой CI и слияния**, не слито; нет назначения адресов/резолвера,
-DNS cache/renewal или внешней сети. Physical DMA 15/17 неизменны.
+Общий минимальный виртуальный критерий DHCPv4/DNS принят: **7/11 в develop**, нет назначения адресов/резолвера, DNS cache/renewal или внешней сети. Physical DMA 15/17 неизменны.
 
-Предки #364–370 и #379 приняты и слиты; retarget на develop `405419d0`, временные additive pull_request triggers удалены. Новая обязательная CI ожидается; код DNS и прежние host stages сохранены.
+[CI/KVM №53019227260](https://github.com/cyrox007/PhoenixOS/actions/runs/53019227260/job/164168004061), IOMMU №53019227255 и IVRS №53019227251 — 3/3 SUCCESS на develop `e9f506ac`; независимое ревью #371 APPROVE, PR слит. Сырой журнал подтвердил DNS11, DHCP9, TCP13, socket9, 44TX/58RX и возврат 8 DMA pages, полный boot и 3 диагностики authorized=false. Embedded kernel_main stack 60 280 B на принятом #371, guard 256 KiB неизменён.

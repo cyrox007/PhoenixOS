@@ -430,18 +430,20 @@ impl<D: NetworkDevice> Service<D> {
             return;
         } // a self datagram is being released
         let this = self.handle(i);
-        if let Some(s) = self.slots.get_mut(j) {
-            if s.generation == h.generation {
-                if let Some(p) = s.entry.as_mut() {
-                    if p.loopback && p.loop_peer == Some(this) {
-                        // Already delivered bytes belong to this exact receiver.
-                        // Retain them until read; subsequent I/O returns Reset.
-                        // The saved peer handle never resolves a replacement.
-                        p.loop_reset = true;
-                    }
-                }
-            }
+        let Some(s) = self.slots.get_mut(j) else {
+            return;
+        };
+        if s.generation != h.generation {
+            return;
         }
+        let Some(p) = s.entry.as_mut() else { return };
+        if !p.loopback || p.loop_peer != Some(this) {
+            return;
+        }
+        // Already delivered bytes belong to this exact receiver.
+        // Retain them until read; subsequent I/O returns Reset.
+        // The saved peer handle never resolves a replacement.
+        p.loop_reset = true;
     }
 
     /// Только stream, заранее известны on-link peer и его порт; accept одноразовый.
@@ -1084,6 +1086,60 @@ mod tests {
         assert_eq!(s.cleanup(2, 2), 1);
         assert_eq!(s.cleanup(3, 2), 1);
         assert_eq!(s.count(), 0);
+        assert_eq!(transmitted(&mut s), initial);
+    }
+    #[test]
+    fn loopback_unlink_guards_only_reset_exact_reciprocal_generation() {
+        let mut s = service();
+        let initial = transmitted(&mut s);
+        let a = s.create(1, Kind::Datagram).unwrap();
+        let b = s.create(2, Kind::Datagram).unwrap();
+        s.bind(1, a, port(1000)).unwrap();
+        s.connect_loopback(1, a, port(1001)).unwrap();
+        s.bind(2, b, port(1001)).unwrap();
+        s.connect_loopback(2, b, port(1000)).unwrap();
+        assert_eq!(s.send(1, a, b"retained", 2), Ok(8));
+        let i = a.slot as usize;
+        let j = b.slot as usize;
+        let source = s.slots[i].entry.unwrap();
+        let target = s.slots[j].entry.unwrap();
+        let stale = Handle {
+            slot: b.slot,
+            generation: b.generation + 1,
+        };
+        let absent = s.handle(2);
+        let invalid = Handle {
+            slot: CAPACITY as u32,
+            generation: 1,
+        };
+        for peer in [None, Some(a), Some(stale), Some(absent), Some(invalid)] {
+            let mut candidate = source;
+            candidate.loop_peer = peer;
+            s.unlink_loopback(i, &candidate);
+            assert!(!s.slots[j].entry.unwrap().loop_reset);
+        }
+        let mut candidate = source;
+        candidate.loopback = false;
+        s.unlink_loopback(i, &candidate);
+        assert!(!s.slots[j].entry.unwrap().loop_reset);
+        let mut candidate = target;
+        candidate.loopback = false;
+        s.slots[j].entry = Some(candidate);
+        s.unlink_loopback(i, &source);
+        assert!(!s.slots[j].entry.unwrap().loop_reset);
+        let mut candidate = target;
+        candidate.loop_peer = Some(b);
+        s.slots[j].entry = Some(candidate);
+        s.unlink_loopback(i, &source);
+        assert!(!s.slots[j].entry.unwrap().loop_reset);
+        s.slots[j].entry = Some(target);
+        s.unlink_loopback(i, &source);
+        let after = s.slots[j].entry.unwrap();
+        assert!(after.loop_reset);
+        assert_eq!(after.loop_peer, target.loop_peer);
+        assert_eq!(after.rx_len, Some(8));
+        assert_eq!(&after.rx[..8], b"retained");
+        assert_eq!(s.slots[j].generation, b.generation);
         assert_eq!(transmitted(&mut s), initial);
     }
     #[test]

@@ -95,7 +95,23 @@ ipv6 padding rejected: OK
 ipv6 exact reply accepted: OK
 ipv6 host request answered: OK
 ipv6 final quiet gate: OK
-virtio net shutdown: OK pages=8 tx=46 rx=69 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 invalid_rx=22 wrong_port=1
+ndp initial ready: OK
+ndp unsolicited rejected and solicitation sent: OK
+ndp checksum rejected: OK
+ndp hop rejected: OK
+ndp option rejected: OK
+ndp target rejected: OK
+ndp truncated rejected: OK
+ndp mac mismatch rejected: OK
+ndp flags rejected: OK
+ndp solicited neighbor accepted: OK
+ndp multicast solicitation answered: OK
+icmpv6 host echo answered: OK
+icmpv6 guest echo sent: OK
+icmpv6 checksum rejected: OK
+icmpv6 exact echo received: OK
+icmpv6 ndp final quiet gate: OK
+virtio net shutdown: OK pages=8 tx=50 rx=84 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 ndp=2 icmpv6=2 invalid_rx=31 wrong_port=1
 reference edu driver: OK
 reference edu irq dma: OK
 graphics profile discovery: OK profile=virtio-gpu vendor=1af4 id=1050

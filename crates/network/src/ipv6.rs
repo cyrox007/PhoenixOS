@@ -53,19 +53,48 @@ pub struct Header {
     pub hop_limit: u8,
 }
 
-fn validate_header(header: Header, payload_len: usize) -> Result<(), Error> {
+/// Internal destination used only by the NDP codec. Public Address/Peer
+/// retain their original unicast-only contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WireDestination {
+    Unicast(Address),
+    SolicitedNode(Address),
+}
+impl WireDestination {
+    pub(crate) fn octets(self) -> [u8; 16] {
+        match self {
+            Self::Unicast(addr) => addr.octets(),
+            Self::SolicitedNode(target) => solicited_node(target),
+        }
+    }
+}
+pub(crate) fn solicited_node(target: Address) -> [u8; 16] {
+    let a = target.octets();
+    [
+        0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, a[13], a[14], a[15],
+    ]
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WireHeader {
+    pub source: Address,
+    pub destination: [u8; 16],
+    pub traffic_class: u8,
+    pub flow_label: u32,
+    pub next_header: u8,
+    pub hop_limit: u8,
+}
+
+fn validate_header(next: u8, hop: u8, flow: u32, payload_len: usize) -> Result<(), Error> {
     if payload_len > MAX_PAYLOAD_LEN {
         return Err(Error::TooLong);
     }
-    if header.hop_limit == 0 {
+    if hop == 0 {
         return Err(Error::InvalidHopLimit);
     }
-    if header.flow_label > 0x000f_ffff {
+    if flow > 0x000f_ffff {
         return Err(Error::InvalidFlowLabel);
     }
-    // Не разбираем цепочки extension headers. TCP/UDP/ICMPv6 здесь
-    // только непрозрачный payload, без обработки транспортных протоколов.
-    match header.next_header {
+    match next {
         6 | 17 | 58 | NEXT_HEADER_EXPERIMENTAL | 254 if payload_len != 0 => Ok(()),
         NEXT_HEADER_NO_NEXT if payload_len == 0 => Ok(()),
         6 | 17 | 58 | NEXT_HEADER_EXPERIMENTAL | 254 | NEXT_HEADER_NO_NEXT => {
@@ -74,65 +103,108 @@ fn validate_header(header: Header, payload_len: usize) -> Result<(), Error> {
         _ => Err(Error::UnsupportedNextHeader),
     }
 }
+pub(crate) fn parse_wire(
+    bytes: &[u8],
+    solicited_target: Option<Address>,
+) -> Result<(WireHeader, &[u8]), Error> {
+    if bytes.len() < HEADER_LEN {
+        return Err(Error::Truncated);
+    }
+    if bytes[0] >> 4 != 6 {
+        return Err(Error::Version);
+    }
+    let length = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    if length > MAX_PAYLOAD_LEN {
+        return Err(Error::TooLong);
+    }
+    if bytes.len() < HEADER_LEN + length {
+        return Err(Error::Truncated);
+    }
+    if bytes.len() != HEADER_LEN + length {
+        return Err(Error::InvalidLength);
+    }
+    let source = Address::new(bytes[8..24].try_into().unwrap())?;
+    let destination: [u8; 16] = bytes[24..40].try_into().unwrap();
+    if Address::new(destination).is_err()
+        && !(solicited_target.is_some_and(|target| solicited_node(target) == destination)
+            && bytes[6] == 58
+            && bytes[7] == 255)
+    {
+        return Err(Error::InvalidAddress);
+    }
+    let prefix = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+    let h = WireHeader {
+        source,
+        destination,
+        traffic_class: ((prefix >> 20) & 0xff) as u8,
+        flow_label: prefix & 0x000f_ffff,
+        next_header: bytes[6],
+        hop_limit: bytes[7],
+    };
+    validate_header(h.next_header, h.hop_limit, h.flow_label, length)?;
+    Ok((h, &bytes[HEADER_LEN..]))
+}
+pub(crate) fn write_wire(
+    source: Address,
+    destination: WireDestination,
+    tc: u8,
+    flow: u32,
+    next: u8,
+    hop: u8,
+    payload: &[u8],
+    output: &mut [u8],
+) -> Result<usize, Error> {
+    validate_header(next, hop, flow, payload.len())?;
+    if matches!(destination, WireDestination::SolicitedNode(_)) && (next != 58 || hop != 255) {
+        return Err(Error::InvalidAddress);
+    }
+    let length = HEADER_LEN + payload.len();
+    if output.len() < length {
+        return Err(Error::BufferTooSmall { required: length });
+    }
+    let prefix = (6_u32 << 28) | (u32::from(tc) << 20) | flow;
+    output[..4].copy_from_slice(&prefix.to_be_bytes());
+    output[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    output[6] = next;
+    output[7] = hop;
+    output[8..24].copy_from_slice(&source.octets());
+    output[24..40].copy_from_slice(&destination.octets());
+    output[HEADER_LEN..length].copy_from_slice(payload);
+    Ok(length)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packet<'a> {
     pub header: Header,
     pub payload: &'a [u8],
 }
-
 impl<'a> Packet<'a> {
-    /// Точный IPv6 пакет, без Ethernet padding и расширенных заголовков.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        if bytes.len() < HEADER_LEN {
-            return Err(Error::Truncated);
-        }
-        if bytes[0] >> 4 != 6 {
-            return Err(Error::Version);
-        }
-        let length = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
-        if length > MAX_PAYLOAD_LEN {
-            return Err(Error::TooLong);
-        }
-        if bytes.len() < HEADER_LEN + length {
-            return Err(Error::Truncated);
-        }
-        if bytes.len() != HEADER_LEN + length {
-            return Err(Error::InvalidLength);
-        }
-        let prefix = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-        let header = Header {
-            source: Address::new(bytes[8..24].try_into().unwrap())?,
-            destination: Address::new(bytes[24..40].try_into().unwrap())?,
-            traffic_class: ((prefix >> 20) & 0xff) as u8,
-            flow_label: prefix & 0x000f_ffff,
-            next_header: bytes[6],
-            hop_limit: bytes[7],
-        };
-        validate_header(header, length)?;
+        let (h, payload) = parse_wire(bytes, None)?;
         Ok(Self {
-            header,
-            payload: &bytes[HEADER_LEN..],
+            header: Header {
+                source: h.source,
+                destination: Address::new(h.destination)?,
+                traffic_class: h.traffic_class,
+                flow_label: h.flow_label,
+                next_header: h.next_header,
+                hop_limit: h.hop_limit,
+            },
+            payload,
         })
     }
 }
-
-/// Сериализация фиксированного IPv6 заголовка; при отказе буфер не меняется.
 pub fn write_packet(header: Header, payload: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-    validate_header(header, payload.len())?;
-    let length = HEADER_LEN + payload.len();
-    if output.len() < length {
-        return Err(Error::BufferTooSmall { required: length });
-    }
-    let prefix = (6_u32 << 28) | (u32::from(header.traffic_class) << 20) | header.flow_label;
-    output[..4].copy_from_slice(&prefix.to_be_bytes());
-    output[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-    output[6] = header.next_header;
-    output[7] = header.hop_limit;
-    output[8..24].copy_from_slice(&header.source.octets());
-    output[24..40].copy_from_slice(&header.destination.octets());
-    output[HEADER_LEN..length].copy_from_slice(payload);
-    Ok(length)
+    write_wire(
+        header.source,
+        WireDestination::Unicast(header.destination),
+        header.traffic_class,
+        header.flow_label,
+        header.next_header,
+        header.hop_limit,
+        payload,
+        output,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

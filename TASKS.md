@@ -277,6 +277,12 @@
   [Контракт и границы](docs/ipv6.md). ICMPv6/NDP и дальнейшие задачи — отдельно;
   develop не слит.
 
+- [ ] ICMPv6/NDP: первый scoped on-link срез, Echo Request/Reply и один
+  NS/solicited NA resolver с проверкой multicast destination, hop255,
+  checksum, адресов, options и flags; [контракт](docs/icmpv6-ndp.md).
+  Полная hosted KVM-приёмка ещё требуется. RA/DAD/SLAAC и другие
+  задачи остаются отдельно.
+
 Эта очередь не закрывает физический Ethernet этапа 0.4 и физический DMA.
 
 ## Правило выполнения

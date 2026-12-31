@@ -782,6 +782,82 @@ def exchange_ipv6_stage(connection, stage):
     send_net_frame(connection,incoming[stage])
     print(f"IPv6 host stage: OK stage={stage+1} tx={int(stage in outgoing)} rx=1",flush=True)
 
+ICMPV6_NDP_MARKERS = [
+    "ndp initial ready: OK",
+    "ndp unsolicited rejected and solicitation sent: OK",
+    "ndp checksum rejected: OK",
+    "ndp hop rejected: OK",
+    "ndp option rejected: OK",
+    "ndp target rejected: OK",
+    "ndp truncated rejected: OK",
+    "ndp mac mismatch rejected: OK",
+    "ndp flags rejected: OK",
+    "ndp solicited neighbor accepted: OK",
+    "ndp multicast solicitation answered: OK",
+    "icmpv6 host echo answered: OK",
+    "icmpv6 guest echo sent: OK",
+    "icmpv6 checksum rejected: OK",
+    "icmpv6 exact echo received: OK",
+]
+
+def icmpv6_ndp_frame(to_host,ty,mode="valid"):
+    guest_mac,host_mac=bytes.fromhex("525400123456"),bytes.fromhex("020000000002")
+    guest_ip,host_ip=(bytes.fromhex("20010db8000000000000000000000001"),
+                      bytes.fromhex("20010db8000000000000000000000002"))
+    source_mac,dest_mac=(guest_mac,host_mac) if to_host else (host_mac,guest_mac)
+    source,dest=(guest_ip,host_ip) if to_host else (host_ip,guest_ip)
+    hop=255 if ty in (135,136) else 64
+    if mode=="hop":hop=254
+    if ty in (135,136):
+        target=dest if ty==135 else source
+        if ty==135:
+            dest=bytes.fromhex("ff0200000000000000000001ff")+target[-3:]
+            dest_mac=bytes.fromhex("3333ff")+target[-3:]
+        if mode=="target":target=target[:-1]+b"\x03"
+        flags=0x60000000 if ty==136 else 0
+        if mode=="flags":flags=0x20000000
+        opt=1 if ty==135 else 2
+        optlen=0 if mode=="option" else 1
+        msg=bytearray(struct.pack("!BBHI",ty,0,0,flags)+target+bytes([opt,optlen])+source_mac)
+        if mode=="mac":source_mac=bytes.fromhex("020000000003")
+    else:
+        token=b"odd" if (to_host and ty==128) or (not to_host and ty==129) else b"even"
+        ident,seq=(0x1234,1) if token==b"odd" else (0x4321,2)
+        msg=bytearray(struct.pack("!BBHHH",ty,0,0,ident,seq)+token)
+    pseudo=source+dest+struct.pack("!I3xB",len(msg),58)
+    checksum=internet_checksum(pseudo+msg)
+    if mode=="checksum":checksum^=1
+    msg[2:4]=struct.pack("!H",checksum)
+    frame=(dest_mac+source_mac+b"\x86\xdd"+struct.pack("!IHBB",6<<28,len(msg),58,hop)
+           +source+dest+msg)
+    if mode=="truncated":frame=frame[:-1]
+    return bytes(frame)
+
+def icmpv6_ndp_gate(token):
+    return (bytes.fromhex("52540012345602000000000288b5")+token).ljust(60,b"\x00")
+
+def icmpv6_ndp_frames():
+    tx={1:icmpv6_ndp_frame(True,135),10:icmpv6_ndp_frame(True,136),
+        11:icmpv6_ndp_frame(True,129),12:icmpv6_ndp_frame(True,128)}
+    rx={0:icmpv6_ndp_frame(False,136),
+        **{i+1:icmpv6_ndp_frame(False,136,mode) for i,mode in enumerate(
+            ("checksum","hop","option","target","truncated","mac","flags","valid"))},
+        9:icmpv6_ndp_frame(False,135),10:icmpv6_ndp_frame(False,128),
+        11:icmpv6_ndp_gate(b"ndp-ping"),12:icmpv6_ndp_frame(False,129,"checksum"),
+        13:icmpv6_ndp_frame(False,129),14:icmpv6_ndp_gate(b"ndp-end")}
+    return tx,rx
+
+def exchange_icmpv6_ndp_stage(connection,stage):
+    tx,rx=icmpv6_ndp_frames()
+    if stage in tx:expect_net_frame(connection,tx[stage],ICMPV6_NDP_MARKERS[stage])
+    import select
+    if select.select([connection],[],[],0.1)[0]:
+        sample=connection.recv(4,socket.MSG_PEEK)
+        if not sample:raise RuntimeError("ICMPv6/NDP: EOF до разрешения gate")
+        raise RuntimeError(f"ICMPv6/NDP: неожиданный TX prefix={sample.hex()}")
+    send_net_frame(connection,rx[stage])
+    print(f"ICMPv6/NDP host stage: OK stage={stage+1} tx={int(stage in tx)} rx=1",flush=True)
+
 def main():
     if len(sys.argv) != 5:
         raise SystemExit("Применение: qemu-hotplug.py <образ> <OVMF_CODE> <OVMF_VARS> <журнал>")
@@ -819,6 +895,7 @@ def main():
         dhcp_stage = 0
         dns_stage = 0
         ipv6_stage = 0
+        ndp_stage = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -955,6 +1032,11 @@ def main():
                             raise RuntimeError("IPv6: нарушение порядка этапов")
                         exchange_ipv6_stage(net_host,ipv6_stage)
                         ipv6_stage+=1
+                    if any(marker in line for marker in ICMPV6_NDP_MARKERS):
+                        if ipv6_stage!=len(IPV6_MARKERS) or ndp_stage>=len(ICMPV6_NDP_MARKERS) or ICMPV6_NDP_MARKERS[ndp_stage] not in line:
+                            raise RuntimeError("ICMPv6/NDP: нарушение последовательности")
+                        exchange_icmpv6_ndp_stage(net_host,ndp_stage)
+                        ndp_stage+=1
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -1082,8 +1164,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or loopback_stage != 1 or netconsole_stage != 1 or dhcp_stage != len(DHCP_MARKERS) or dns_stage != len(DNS_MARKERS) or ipv6_stage != len(IPV6_MARKERS):
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3, loopback, network console, DHCP, DNS и IPv6 обмена")
+            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or loopback_stage != 1 or netconsole_stage != 1 or dhcp_stage != len(DHCP_MARKERS) or dns_stage != len(DNS_MARKERS) or ipv6_stage != len(IPV6_MARKERS) or ndp_stage != len(ICMPV6_NDP_MARKERS):
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3, loopback, network console, DHCP, DNS, IPv6 и ICMPv6/NDP обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

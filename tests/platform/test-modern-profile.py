@@ -361,6 +361,36 @@ class ModernProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
                 QEMU.exchange_dns_stage(a,10)
 
+    def test_host_icmpv6_ndp_exact_transcript(self):
+        tx,rx=QEMU.icmpv6_ndp_frames()
+        self.assertEqual(len(tx),4)
+        self.assertEqual(len(rx),15)
+        self.assertEqual(tx[1][:14],bytes.fromhex("3333ff00000252540012345686dd"))
+        self.assertEqual(rx[9][:14],bytes.fromhex("3333ff00000102000000000286dd"))
+        self.assertEqual(tx[1][38:54],bytes.fromhex("ff0200000000000000000001ff000002"))
+        self.assertEqual(rx[9][38:54],bytes.fromhex("ff0200000000000000000001ff000001"))
+        self.assertEqual(tx[1][54],135);self.assertEqual(tx[10][54],136)
+        self.assertEqual(tx[1][21],255);self.assertEqual(tx[10][21],255)
+        for f in (*tx.values(),rx[8],rx[9],rx[10],rx[13]):
+            self.assertEqual(QEMU.internet_checksum(f[22:54]+struct.pack("!I3xB",len(f)-54,58)+f[54:]),0)
+        self.assertNotEqual(QEMU.internet_checksum(rx[12][22:54]+struct.pack("!I3xB",len(rx[12])-54,58)+rx[12][54:]),0)
+        a,b=socket.socketpair()
+        with a,b:
+            a.settimeout(1);b.settimeout(1)
+            for stage in range(len(QEMU.ICMPV6_NDP_MARKERS)):
+                if stage in tx:QEMU.send_net_frame(b,tx[stage])
+                QEMU.exchange_icmpv6_ndp_stage(a,stage)
+                QEMU.expect_net_frame(b,rx[stage],"ICMPv6/NDP fixture")
+            QEMU.send_net_frame(b,tx[1])
+            with self.assertRaisesRegex(RuntimeError,"неожиданный TX prefix="):
+                QEMU.exchange_icmpv6_ndp_stage(a,14)
+            QEMU.expect_net_frame(a,tx[1],"discard intentional unexpected TX")
+        a,b=socket.socketpair()
+        with a:
+            b.close()
+            with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
+                QEMU.exchange_icmpv6_ndp_stage(a,14)
+
     def test_host_ipv6_exact_transcript(self):
         # Independent literal request/response headers (Ethernet + 40 B IPv6).
         guest="525400123456"

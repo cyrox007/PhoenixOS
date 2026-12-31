@@ -858,6 +858,93 @@ def exchange_icmpv6_ndp_stage(connection,stage):
     send_net_frame(connection,rx[stage])
     print(f"ICMPv6/NDP host stage: OK stage={stage+1} tx={int(stage in tx)} rx=1",flush=True)
 
+SLAAC_MARKERS=[
+    "slaac link DAD sent: OK",
+    "slaac link conflict rejected and DAD retried: OK",
+    "slaac link ready and RS sent: OK",
+    "slaac wrong router rejected: OK",
+    "slaac hop rejected: OK",
+    "slaac checksum rejected: OK",
+    "slaac option rejected: OK",
+    "slaac prefix rejected: OK",
+    "slaac lifetime rejected: OK",
+    "slaac RA accepted and global DAD sent: OK",
+    "slaac global conflict rejected and reset: OK",
+    "slaac retry link ready and RS sent: OK",
+    "slaac retry RA accepted and global DAD sent: OK",
+    "slaac foreign conflict rejected: OK",
+    "slaac preferred deprecated expired lifecycle: OK",
+]
+SLAAC_GUEST=bytes.fromhex("525400123456")
+SLAAC_ROUTER=bytes.fromhex("020000000002")
+SLAAC_IID=bytes.fromhex("123456789abcdef0")
+SLAAC_LINK=bytes.fromhex("fe80000000000000")+SLAAC_IID
+SLAAC_ROUTER_IP=bytes.fromhex("fe800000000000000000000000000002")
+SLAAC_PREFIX1=bytes.fromhex("20010db800000001")
+SLAAC_PREFIX2=bytes.fromhex("20010db800000002")
+SLAAC_ALL_NODES=bytes.fromhex("ff020000000000000000000000000001")
+SLAAC_ALL_ROUTERS=bytes.fromhex("ff020000000000000000000000000002")
+
+def slaac_frame(src_mac,dst_mac,src,dst,body,hop=255,bad_sum=False):
+    msg=bytearray(body)
+    msg[2:4]=struct.pack("!H",internet_checksum(src+dst+struct.pack("!I3xB",len(msg),58)+msg) ^ int(bad_sum))
+    return dst_mac+src_mac+bytes.fromhex("86dd")+struct.pack("!IHBB",6<<28,len(msg),58,hop)+src+dst+msg
+
+def slaac_ns(target,from_guest=True):
+    dst=bytes.fromhex("ff0200000000000000000001ff")+target[-3:]
+    return slaac_frame(SLAAC_GUEST if from_guest else SLAAC_ROUTER,
+        bytes.fromhex("3333ff")+target[-3:],bytes(16),dst,
+        struct.pack("!BBHI",135,0,0,0)+target)
+
+def slaac_na(target):
+    return slaac_frame(SLAAC_ROUTER,bytes.fromhex("333300000001"),
+        target,SLAAC_ALL_NODES,struct.pack("!BBHI",136,0,0,0x20000000)
+        +target+bytes([2,1])+SLAAC_ROUTER)
+
+def slaac_rs():
+    return slaac_frame(SLAAC_GUEST,bytes.fromhex("333300000002"),SLAAC_LINK,
+        SLAAC_ALL_ROUTERS,struct.pack("!BBHI",133,0,0,0)+bytes([1,1])+SLAAC_GUEST)
+
+def slaac_ra(prefix,mode="valid"):
+    src=SLAAC_ROUTER_IP if mode!="router" else SLAAC_ROUTER_IP[:-1]+bytes([3])
+    hop=254 if mode=="hop" else 255
+    olen=0 if mode=="option" else 1
+    flags=0x80 if mode=="prefix" else 0xc0
+    valid,preferred=(10,20) if mode=="lifetime" else (60,20)
+    msg=struct.pack("!BBHBBHII",134,0,0,64,0,0,0,0)
+    msg+=bytes([1,olen])+SLAAC_ROUTER
+    msg+=struct.pack("!BBBBIII",3,4,64,flags,valid,preferred,0)+prefix+bytes(8)
+    return slaac_frame(SLAAC_ROUTER,SLAAC_GUEST,src,SLAAC_LINK,msg,hop,mode=="checksum")
+
+def slaac_gate(token):
+    return (SLAAC_GUEST+SLAAC_ROUTER+bytes.fromhex("88b5")+token).ljust(60,bytes(1))
+
+def slaac_frames():
+    tx={0:slaac_ns(SLAAC_LINK),1:slaac_ns(SLAAC_LINK),2:slaac_rs(),
+        9:slaac_ns(SLAAC_PREFIX1+SLAAC_IID),10:slaac_ns(SLAAC_LINK),
+        11:slaac_rs(),12:slaac_ns(SLAAC_PREFIX2+SLAAC_IID)}
+    rx={0:slaac_ns(SLAAC_LINK,False),1:slaac_gate(b"slaac-l1"),
+        **{i+2:slaac_ra(SLAAC_PREFIX1,mode) for i,mode in enumerate(
+            ("router","hop","checksum","option","prefix","lifetime","valid"))},
+        9:slaac_na(SLAAC_PREFIX1+SLAAC_IID),10:slaac_gate(b"slaac-l2"),
+        11:slaac_ra(SLAAC_PREFIX2),12:slaac_ns(SLAAC_PREFIX1+SLAAC_IID,False),
+        13:slaac_gate(b"slaac-g2"),14:slaac_gate(b"slaac-end")}
+    return tx,rx
+
+def exchange_slaac_stage(connection,stage):
+    tx,rx=slaac_frames()
+    if stage in tx:expect_net_frame(connection,tx[stage],SLAAC_MARKERS[stage])
+    import select
+    # Successful DAD gates require at least one actual quiet second, in
+    # addition to the guest's explicit logical clock boundary assertions.
+    quiet=1.05 if stage in (1,10,13) else 0.1
+    if select.select([connection],[],[],quiet)[0]:
+        sample=connection.recv(4,socket.MSG_PEEK)
+        if not sample:raise RuntimeError("SLAAC: EOF до разрешения gate")
+        raise RuntimeError(f"SLAAC: неожиданный TX prefix={sample.hex()}")
+    send_net_frame(connection,rx[stage])
+    print(f"SLAAC host stage: OK stage={stage+1} tx={int(stage in tx)} rx=1 quiet={quiet}",flush=True)
+
 def main():
     if len(sys.argv) != 5:
         raise SystemExit("Применение: qemu-hotplug.py <образ> <OVMF_CODE> <OVMF_VARS> <журнал>")
@@ -896,6 +983,7 @@ def main():
         dns_stage = 0
         ipv6_stage = 0
         ndp_stage = 0
+        slaac_stage = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -1037,6 +1125,11 @@ def main():
                             raise RuntimeError("ICMPv6/NDP: нарушение последовательности")
                         exchange_icmpv6_ndp_stage(net_host,ndp_stage)
                         ndp_stage+=1
+                    if any(marker in line for marker in SLAAC_MARKERS):
+                        if ndp_stage!=len(ICMPV6_NDP_MARKERS) or slaac_stage>=len(SLAAC_MARKERS) or SLAAC_MARKERS[slaac_stage] not in line:
+                            raise RuntimeError("SLAAC: нарушение последовательности")
+                        exchange_slaac_stage(net_host,slaac_stage)
+                        slaac_stage+=1
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -1164,8 +1257,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or loopback_stage != 1 or netconsole_stage != 1 or dhcp_stage != len(DHCP_MARKERS) or dns_stage != len(DNS_MARKERS) or ipv6_stage != len(IPV6_MARKERS) or ndp_stage != len(ICMPV6_NDP_MARKERS):
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3, loopback, network console, DHCP, DNS, IPv6 и ICMPv6/NDP обмена")
+            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or loopback_stage != 1 or netconsole_stage != 1 or dhcp_stage != len(DHCP_MARKERS) or dns_stage != len(DNS_MARKERS) or ipv6_stage != len(IPV6_MARKERS) or ndp_stage != len(ICMPV6_NDP_MARKERS) or slaac_stage != len(SLAAC_MARKERS):
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3, loopback, network console, DHCP, DNS, IPv6, ICMPv6/NDP и SLAAC обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

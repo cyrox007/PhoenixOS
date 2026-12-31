@@ -998,7 +998,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         "INFO",
         format_args!(
-            "virtio net shutdown: OK pages={returned} tx=50 rx=84 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 ndp=2 icmpv6=2 invalid_rx=31 wrong_port=1"
+            "virtio net shutdown: OK pages={returned} tx=57 rx=99 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 ndp=2 icmpv6=2 slaac=1 dad_conflicts=2 invalid_rx=38 wrong_port=1"
         ),
     );
 
@@ -3733,6 +3733,176 @@ fn icmpv6_ndp_virtual_probe(
     assert_eq!(&input[14..21], b"ndp-end");
     assert!(input[21..60].iter().all(|b| *b == 0));
     serial::line(out, "INFO", format_args!("icmpv6 ndp final quiet gate: OK"));
+    slaac_virtual_probe(interface.into_device(), input, out, wait_frame)
+}
+
+#[inline(never)]
+fn slaac_virtual_probe(
+    device: virtio_net::ActiveNet,
+    input: &mut [u8],
+    out: &mut serial::Com1,
+    wait_frame: fn(
+        &mut phoenix_network::NetworkInterface<virtio_net::ActiveNet>,
+        &mut [u8],
+    ) -> usize,
+) -> virtio_net::ActiveNet {
+    use phoenix_network::{
+        MacAddress, NetworkInterface,
+        ipv6::Address,
+        slaac::{Client, Error, State, Status},
+    };
+    let mut interface = NetworkInterface::new(device);
+    let router = Address::new([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]).unwrap();
+    let router_mac = MacAddress::new([2, 0, 0, 0, 0, 2]).unwrap();
+    let iid = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+    let mut c = Client::new(interface.info().mac_address(), iid, router, router_mac, 0).unwrap();
+    c.start_link(&mut interface, 0).unwrap();
+    assert_eq!(c.link_local(0).unwrap(), None);
+    serial::line(out, "INFO", format_args!("slaac link DAD sent: OK"));
+    let n = wait_frame(&mut interface, input);
+    c.receive_conflict(&input[..n], 1).unwrap();
+    assert_eq!(c.state(), State::Duplicate);
+    assert_eq!(c.link_local(1).unwrap(), None);
+    c.reset(2).unwrap();
+    c.start_link(&mut interface, 2).unwrap();
+    serial::line(
+        out,
+        "INFO",
+        format_args!("slaac link conflict rejected and DAD retried: OK"),
+    );
+    const GATE: [u8; 14] = [
+        0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5,
+    ];
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(n, 60);
+    assert_eq!(&input[..14], &GATE);
+    assert_eq!(&input[14..22], b"slaac-l1");
+    assert!(input[22..60].iter().all(|b| *b == 0));
+    assert_eq!(c.link_local(1002).unwrap(), None);
+    assert_eq!(c.advance(1002).unwrap(), State::LinkReady);
+    let link = Address::new([
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0,
+    ])
+    .unwrap();
+    assert_eq!(c.link_local(1002).unwrap(), Some(link));
+    c.solicit_router(&mut interface, 1002).unwrap();
+    serial::line(
+        out,
+        "INFO",
+        format_args!("slaac link ready and RS sent: OK"),
+    );
+    for (i, (error, marker)) in [
+        (Error::Peer, "slaac wrong router rejected: OK"),
+        (Error::Type, "slaac hop rejected: OK"),
+        (Error::Checksum, "slaac checksum rejected: OK"),
+        (Error::Options, "slaac option rejected: OK"),
+        (Error::Prefix, "slaac prefix rejected: OK"),
+        (Error::Lifetime, "slaac lifetime rejected: OK"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = wait_frame(&mut interface, input);
+        assert_eq!(c.receive_ra(&input[..n], 1003 + i as u64), Err(error));
+        assert_eq!(c.state(), State::AwaitRa);
+        assert_eq!(c.configuration(1003 + i as u64).unwrap(), None);
+        serial::line(out, "INFO", format_args!("{marker}"));
+    }
+    let n = wait_frame(&mut interface, input);
+    c.receive_ra(&input[..n], 1009).unwrap();
+    assert_eq!(c.configuration(1009).unwrap(), None);
+    c.start_global(&mut interface, 1009).unwrap();
+    serial::line(
+        out,
+        "INFO",
+        format_args!("slaac RA accepted and global DAD sent: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    c.receive_conflict(&input[..n], 1010).unwrap();
+    assert_eq!(c.state(), State::Duplicate);
+    assert_eq!(c.configuration(1010).unwrap(), None);
+    c.reset(1011).unwrap();
+    c.start_link(&mut interface, 1011).unwrap();
+    serial::line(
+        out,
+        "INFO",
+        format_args!("slaac global conflict rejected and reset: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(n, 60);
+    assert_eq!(&input[..14], &GATE);
+    assert_eq!(&input[14..22], b"slaac-l2");
+    assert!(input[22..60].iter().all(|b| *b == 0));
+    assert_eq!(c.link_local(2011).unwrap(), None);
+    assert_eq!(c.advance(2011).unwrap(), State::LinkReady);
+    c.solicit_router(&mut interface, 2011).unwrap();
+    serial::line(
+        out,
+        "INFO",
+        format_args!("slaac retry link ready and RS sent: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    c.receive_ra(&input[..n], 2012).unwrap();
+    c.start_global(&mut interface, 2012).unwrap();
+    assert_eq!(c.configuration(2012).unwrap(), None);
+    serial::line(
+        out,
+        "INFO",
+        format_args!("slaac retry RA accepted and global DAD sent: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(c.receive_conflict(&input[..n], 2013), Err(Error::Type));
+    assert_eq!(c.state(), State::GlobalTentative);
+    assert_eq!(c.configuration(2013).unwrap(), None);
+    serial::line(
+        out,
+        "INFO",
+        format_args!("slaac foreign conflict rejected: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(n, 60);
+    assert_eq!(&input[..14], &GATE);
+    assert_eq!(&input[14..22], b"slaac-g2");
+    assert!(input[22..60].iter().all(|b| *b == 0));
+    assert_eq!(c.configuration(3012).unwrap(), None);
+    assert_eq!(c.advance(3012).unwrap(), State::Bound);
+    let cfg = c.configuration(3012).unwrap().unwrap();
+    assert_eq!(
+        cfg.address,
+        Address::new([
+            0x20, 1, 0x0d, 0xb8, 0, 0, 0, 2, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0
+        ])
+        .unwrap()
+    );
+    assert_eq!(
+        (cfg.preferred_until_ms, cfg.valid_until_ms, cfg.status),
+        (22012, 62012, Status::Preferred)
+    );
+    assert_eq!(
+        c.configuration(22011).unwrap().unwrap().status,
+        Status::Preferred
+    );
+    assert_eq!(
+        c.configuration(22012).unwrap().unwrap().status,
+        Status::Deprecated
+    );
+    assert_eq!(
+        c.configuration(62011).unwrap().unwrap().status,
+        Status::Deprecated
+    );
+    assert_eq!(c.configuration(62012).unwrap(), None);
+    assert_eq!(c.state(), State::Expired);
+    serial::line(
+        out,
+        "INFO",
+        format_args!("slaac preferred deprecated expired lifecycle: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(n, 60);
+    assert_eq!(&input[..14], &GATE);
+    assert_eq!(&input[14..23], b"slaac-end");
+    assert!(input[23..60].iter().all(|b| *b == 0));
+    serial::line(out, "INFO", format_args!("slaac final quiet gate: OK"));
     interface.into_device()
 }
 

@@ -361,6 +361,39 @@ class ModernProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
                 QEMU.exchange_dns_stage(a,10)
 
+    def test_host_slaac_lifecycle_transcript(self):
+        tx,rx=QEMU.slaac_frames()
+        self.assertEqual(len(tx),7)
+        self.assertEqual(len(rx),15)
+        self.assertEqual(tx[0][:14],bytes.fromhex("3333ffbcdef052540012345686dd"))
+        self.assertEqual(tx[0][22:38],bytes(16))
+        self.assertEqual(tx[0][38:54],bytes.fromhex("ff0200000000000000000001ffbcdef0"))
+        self.assertEqual(len(tx[0]),78)
+        self.assertEqual(tx[2][:14],bytes.fromhex("33330000000252540012345686dd"))
+        self.assertEqual(tx[2][22:38],QEMU.SLAAC_LINK)
+        self.assertEqual(rx[9][:6],bytes.fromhex("333300000001"))
+        self.assertEqual(rx[9][58],0x20)
+        self.assertEqual(rx[8][54],134)
+        for f in (*tx.values(),rx[0],rx[8],rx[9],rx[11],rx[12]):
+            self.assertEqual(QEMU.internet_checksum(f[22:54]+struct.pack("!I3xB",len(f)-54,58)+f[54:]),0)
+        self.assertNotEqual(QEMU.internet_checksum(rx[4][22:54]+struct.pack("!I3xB",len(rx[4])-54,58)+rx[4][54:]),0)
+        a,b=socket.socketpair()
+        with a,b:
+            a.settimeout(2);b.settimeout(2)
+            for stage in range(len(QEMU.SLAAC_MARKERS)):
+                if stage in tx:QEMU.send_net_frame(b,tx[stage])
+                QEMU.exchange_slaac_stage(a,stage)
+                QEMU.expect_net_frame(b,rx[stage],"SLAAC fixture")
+            QEMU.send_net_frame(b,tx[0])
+            with self.assertRaisesRegex(RuntimeError,"неожиданный TX prefix="):
+                QEMU.exchange_slaac_stage(a,14)
+            QEMU.expect_net_frame(a,tx[0],"discard intentional unexpected TX")
+        a,b=socket.socketpair()
+        with a:
+            b.close()
+            with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
+                QEMU.exchange_slaac_stage(a,14)
+
     def test_host_icmpv6_ndp_exact_transcript(self):
         tx,rx=QEMU.icmpv6_ndp_frames()
         self.assertEqual(len(tx),4)

@@ -286,6 +286,15 @@
   полный boot и 3 read-only диагностики. [Контракт](docs/icmpv6-ndp.md).
   RA/DAD/SLAAC и другие задачи отдельно. Develop не слит.
 
+- [x] SLAAC (только ограниченный stacked-кандидат #377): жизненный
+  цикл link-local DAD/RS/pinned RA с одним /64 PIO/global DAD,
+  два фактических конфликта и retry, finite lifetimes.
+  [Реальный CI/KVM №52923601225](https://github.com/cyrox007/PhoenixOS/actions/runs/52923601225/job/163849330101)
+  подтвердил 15 host stages, 7 отказов, 3 quiet gates по 1.05 с,
+  57 TX / 99 RX, 8 возвращённых DMA pages, полный boot и 3 read-only
+  диагностики. [Контракт](docs/slaac.md). Не DHCPv6/MLD, не реальные
+  interface/route/DNS изменения и не полноценный SLAAC. Develop не слит.
+
 Эта очередь не закрывает физический Ethernet этапа 0.4 и физический DMA.
 
 ## Правило выполнения

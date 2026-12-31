@@ -48,10 +48,19 @@ pub(crate) fn transport_checksum(
     protocol: u8,
     bytes: &[u8],
 ) -> u16 {
+    transport_checksum_wire(source.octets(), destination.octets(), protocol, bytes)
+}
+
+pub(crate) fn transport_checksum_wire(
+    source: [u8; 4],
+    destination: [u8; 4],
+    protocol: u8,
+    bytes: &[u8],
+) -> u16 {
     debug_assert!(bytes.len() <= MAX_PAYLOAD_LEN);
     let mut pseudo = [0; 12];
-    pseudo[..4].copy_from_slice(&source.octets());
-    pseudo[4..8].copy_from_slice(&destination.octets());
+    pseudo[..4].copy_from_slice(&source);
+    pseudo[4..8].copy_from_slice(&destination);
     pseudo[9] = protocol;
     pseudo[10..12].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
     let sum = u32::from(!checksum(&pseudo)) + u32::from(!checksum(bytes));
@@ -77,42 +86,8 @@ pub struct Packet<'a> {
 
 impl<'a> Packet<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Ipv4Error> {
-        if bytes.len() < HEADER_LEN {
-            return Err(Ipv4Error::Truncated);
-        }
-        if bytes[0] >> 4 != 4 {
-            return Err(Ipv4Error::Version);
-        }
-        match bytes[0] & 15 {
-            0..=4 => return Err(Ipv4Error::HeaderLength),
-            5 => {}
-            _ => return Err(Ipv4Error::OptionsUnsupported),
-        }
-        let length = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
-        if length < HEADER_LEN {
-            return Err(Ipv4Error::InvalidLength);
-        }
-        if length > MAX_PACKET_LEN {
-            return Err(Ipv4Error::TooLong);
-        }
-        if length > bytes.len() {
-            return Err(Ipv4Error::Truncated);
-        }
-        let flags = u16::from_be_bytes([bytes[6], bytes[7]]);
-        if flags & 0x8000 != 0 {
-            return Err(Ipv4Error::ReservedFlag);
-        }
-        // MF или ненулевое fragment offset: без реассемблирования
-        // такой пакет не передаётся протоколам верхнего уровня.
-        if flags & 0x3fff != 0 {
-            return Err(Ipv4Error::Fragmented);
-        }
-        if checksum(&bytes[..HEADER_LEN]) != 0 {
-            return Err(Ipv4Error::Checksum);
-        }
-        if bytes[8] == 0 {
-            return Err(Ipv4Error::InvalidTtl);
-        }
+        let wire = parse_wire(bytes)?;
+        let bytes = wire.header;
         let source = Ipv4Address::new(bytes[12..16].try_into().unwrap())
             .map_err(|_| Ipv4Error::InvalidAddress)?;
         let destination = Ipv4Address::new(bytes[16..20].try_into().unwrap())
@@ -125,20 +100,93 @@ impl<'a> Packet<'a> {
                 ttl: bytes[8],
                 protocol: bytes[9],
                 traffic_class: bytes[1],
-                dont_fragment: flags & 0x4000 != 0,
+                dont_fragment: bytes[6] & 0x40 != 0,
             },
-            // Total length, а не Ethernet padding, определяет payload.
-            payload: &bytes[HEADER_LEN..length],
+            payload: wire.payload,
         })
     }
 }
 
+// Внутренний wire-слой без адресной политики. DHCP bootstrap проверяет
+// строго ограниченные адреса/порты самостоятельно; публичный Packet остаётся unicast.
+pub(crate) struct WirePacket<'a> {
+    pub header: &'a [u8],
+    pub payload: &'a [u8],
+}
+pub(crate) fn parse_wire(bytes: &[u8]) -> Result<WirePacket<'_>, Ipv4Error> {
+    if bytes.len() < HEADER_LEN {
+        return Err(Ipv4Error::Truncated);
+    }
+    if bytes[0] >> 4 != 4 {
+        return Err(Ipv4Error::Version);
+    }
+    match bytes[0] & 15 {
+        0..=4 => return Err(Ipv4Error::HeaderLength),
+        5 => {}
+        _ => return Err(Ipv4Error::OptionsUnsupported),
+    }
+    let length = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+    if length < HEADER_LEN {
+        return Err(Ipv4Error::InvalidLength);
+    }
+    if length > MAX_PACKET_LEN {
+        return Err(Ipv4Error::TooLong);
+    }
+    if length > bytes.len() {
+        return Err(Ipv4Error::Truncated);
+    }
+    let flags = u16::from_be_bytes([bytes[6], bytes[7]]);
+    if flags & 0x8000 != 0 {
+        return Err(Ipv4Error::ReservedFlag);
+    }
+    // MF или ненулевое fragment offset: без реассемблирования
+    // такой пакет не передаётся протоколам верхнего уровня.
+    if flags & 0x3fff != 0 {
+        return Err(Ipv4Error::Fragmented);
+    }
+    if checksum(&bytes[..HEADER_LEN]) != 0 {
+        return Err(Ipv4Error::Checksum);
+    }
+    if bytes[8] == 0 {
+        return Err(Ipv4Error::InvalidTtl);
+    }
+    Ok(WirePacket {
+        header: &bytes[..HEADER_LEN],
+        payload: &bytes[HEADER_LEN..length],
+    })
+}
+
 /// Полный IPv4-пакет, без опций и fragment offset. При отказе буфер не меняется.
 pub fn write_packet(header: Header, payload: &[u8], output: &mut [u8]) -> Result<usize, Ipv4Error> {
+    write_wire(
+        header.source.octets(),
+        header.destination.octets(),
+        header.identification,
+        header.ttl,
+        header.protocol,
+        header.traffic_class,
+        header.dont_fragment,
+        payload,
+        output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_wire(
+    source: [u8; 4],
+    destination: [u8; 4],
+    identification: u16,
+    ttl: u8,
+    protocol: u8,
+    traffic_class: u8,
+    dont_fragment: bool,
+    payload: &[u8],
+    output: &mut [u8],
+) -> Result<usize, Ipv4Error> {
     if payload.len() > MAX_PAYLOAD_LEN {
         return Err(Ipv4Error::TooLong);
     }
-    if header.ttl == 0 {
+    if ttl == 0 {
         return Err(Ipv4Error::InvalidTtl);
     }
     let length = HEADER_LEN + payload.len();
@@ -147,16 +195,16 @@ pub fn write_packet(header: Header, payload: &[u8], output: &mut [u8]) -> Result
     }
     output[..HEADER_LEN].fill(0);
     output[0] = 0x45;
-    output[1] = header.traffic_class;
+    output[1] = traffic_class;
     output[2..4].copy_from_slice(&(length as u16).to_be_bytes());
-    output[4..6].copy_from_slice(&header.identification.to_be_bytes());
-    if header.dont_fragment {
+    output[4..6].copy_from_slice(&identification.to_be_bytes());
+    if dont_fragment {
         output[6] = 0x40;
     }
-    output[8] = header.ttl;
-    output[9] = header.protocol;
-    output[12..16].copy_from_slice(&header.source.octets());
-    output[16..20].copy_from_slice(&header.destination.octets());
+    output[8] = ttl;
+    output[9] = protocol;
+    output[12..16].copy_from_slice(&source);
+    output[16..20].copy_from_slice(&destination);
     let sum = checksum(&output[..HEADER_LEN]);
     output[10..12].copy_from_slice(&sum.to_be_bytes());
     output[HEADER_LEN..length].copy_from_slice(payload);

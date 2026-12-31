@@ -32,6 +32,14 @@ impl<'a> Datagram<'a> {
         destination: Ipv4Address,
         bytes: &'a [u8],
     ) -> Result<Self, UdpError> {
+        Self::parse_wire(source.octets(), destination.octets(), bytes)
+    }
+
+    pub(crate) fn parse_wire(
+        source: [u8; 4],
+        destination: [u8; 4],
+        bytes: &'a [u8],
+    ) -> Result<Self, UdpError> {
         if bytes.len() < HEADER_LEN {
             return Err(UdpError::Truncated);
         }
@@ -48,7 +56,7 @@ impl<'a> Datagram<'a> {
         // IPv4 UDP допускает отсутствие checksum (wire value zero). Исходящие
         // пакеты всегда содержат checksum; вычисленный ноль кодируется 0xffff.
         if bytes[6..8] != [0, 0]
-            && ipv4::transport_checksum(source, destination, PROTOCOL_UDP, bytes) != 0
+            && ipv4::transport_checksum_wire(source, destination, PROTOCOL_UDP, bytes) != 0
         {
             return Err(UdpError::Checksum);
         }
@@ -65,6 +73,15 @@ impl<'a> Datagram<'a> {
         destination: Ipv4Address,
         output: &mut [u8],
     ) -> Result<usize, UdpError> {
+        self.write_wire(source.octets(), destination.octets(), output)
+    }
+
+    pub(crate) fn write_wire(
+        self,
+        source: [u8; 4],
+        destination: [u8; 4],
+        output: &mut [u8],
+    ) -> Result<usize, UdpError> {
         if self.data.len() > MAX_DATA_LEN {
             return Err(UdpError::TooLong);
         }
@@ -77,7 +94,8 @@ impl<'a> Datagram<'a> {
         output[4..6].copy_from_slice(&(length as u16).to_be_bytes());
         output[6..8].fill(0);
         output[8..length].copy_from_slice(self.data);
-        let sum = ipv4::transport_checksum(source, destination, PROTOCOL_UDP, &output[..length]);
+        let sum =
+            ipv4::transport_checksum_wire(source, destination, PROTOCOL_UDP, &output[..length]);
         output[6..8].copy_from_slice(&(if sum == 0 { 0xffff } else { sum }).to_be_bytes());
         Ok(length)
     }

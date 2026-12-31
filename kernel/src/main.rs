@@ -982,6 +982,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         wait_icmp_frame,
     );
+    active_net = dhcp_virtual_probe(active_net, &mut icmp_frame, &mut out, wait_icmp_frame);
     let mut completed = false;
     for _ in 0..120_000_000_u32 {
         if active_net
@@ -1002,7 +1003,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         "INFO",
         format_args!(
-            "virtio net shutdown: OK pages={returned} tx=37 rx=38 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 invalid_rx=3 wrong_port=1"
+            "virtio net shutdown: OK pages={returned} tx=40 rx=47 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 dhcp=1 invalid_rx=9 wrong_port=1"
         ),
     );
 
@@ -3180,6 +3181,118 @@ fn socket_virtual_probe(
     assert_eq!(&input[14..24], b"socket-end");
     assert!(input[24..60].iter().all(|b| *b == 0));
     serial::line(out, "INFO", format_args!("socket final quiet gate: OK"));
+    interface.into_device()
+}
+
+/// DHCP bootstrap only against the existing isolated QEMU host fixture.
+/// Keep temporary wire buffers outside the guarded kernel_main/NVMe frame.
+#[inline(never)]
+fn dhcp_virtual_probe(
+    device: virtio_net::ActiveNet,
+    input: &mut [u8],
+    out: &mut serial::Com1,
+    wait_frame: fn(
+        &mut phoenix_network::NetworkInterface<virtio_net::ActiveNet>,
+        &mut [u8],
+    ) -> usize,
+) -> virtio_net::ActiveNet {
+    use core::num::NonZeroU32;
+    use phoenix_network::{
+        NetworkInterface,
+        dhcpv4::{Client, Error, Event, Scratch, State, TIMEOUT_MS},
+    };
+    let mut interface = NetworkInterface::new(device);
+    let mac = interface.info().mac_address();
+    let mut scratch = Scratch::new();
+    let mut client = Client::new(mac, NonZeroU32::new(0x10203040).unwrap(), 0);
+    client
+        .discover(&mut interface, 0, 0x2701, &mut scratch)
+        .expect("DHCP DISCOVER");
+    serial::line(out, "INFO", format_args!("dhcp discover sent: OK"));
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(client.receive(&input[..len], 1), Err(Error::Identity));
+    assert_eq!(client.state(), State::Selecting);
+    serial::line(out, "INFO", format_args!("dhcp foreign xid rejected: OK"));
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(client.receive(&input[..len], 2), Err(Error::Options));
+    serial::line(out, "INFO", format_args!("dhcp bad options rejected: OK"));
+    let len = wait_frame(&mut interface, input);
+    let Ok(Event::Offered(configuration)) = client.receive(&input[..len], 3) else {
+        panic!("DHCP OFFER");
+    };
+    assert_eq!(configuration.address.octets(), [192, 0, 2, 10]);
+    assert_eq!(configuration.server.octets(), [192, 0, 2, 2]);
+    assert_eq!(configuration.subnet_mask, [255, 255, 255, 0]);
+    assert_eq!(client.lease(3), Ok(None));
+    client
+        .request(&mut interface, 4, 0x2702, &mut scratch)
+        .expect("DHCP REQUEST");
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dhcp offer selected request sent: OK"),
+    );
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(client.receive(&input[..len], 5), Err(Error::Server));
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dhcp foreign server rejected: OK"),
+    );
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(client.receive(&input[..len], 6), Err(Error::Server));
+    serial::line(out, "INFO", format_args!("dhcp foreign mac rejected: OK"));
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(client.receive(&input[..len], 7), Err(Error::Address));
+    assert_eq!(client.lease(7), Ok(None));
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dhcp substituted address rejected: OK"),
+    );
+    let len = wait_frame(&mut interface, input);
+    let Ok(Event::Bound(lease)) = client.receive(&input[..len], 8) else {
+        panic!("DHCP ACK");
+    };
+    assert_eq!(lease.configuration, configuration);
+    assert_eq!(lease.expires_at_ms, 60_004);
+    assert_eq!(client.lease(60_003), Ok(Some(lease)));
+    assert_eq!(client.lease(60_004), Err(Error::Expired));
+    assert_eq!(client.lease(60_004), Ok(None));
+    assert_eq!(client.state(), State::Expired);
+    let mut next = Client::new(mac, NonZeroU32::new(0x10203041).unwrap(), 60_004);
+    next.discover(&mut interface, 60_004, 0x2703, &mut scratch)
+        .expect("DHCP second DISCOVER");
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dhcp lease expired fresh discover: OK"),
+    );
+    assert_eq!(next.advance(60_004 + TIMEOUT_MS), Err(Error::Expired));
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(
+        next.receive(&input[..len], 60_004 + TIMEOUT_MS),
+        Err(Error::State)
+    );
+    assert_eq!(next.lease(60_004 + TIMEOUT_MS), Ok(None));
+    assert_eq!(next.state(), State::Failed);
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dhcp timeout late reply rejected: OK"),
+    );
+    // Independent host must observe no unwanted transmission while adapter live.
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(len, 60);
+    assert_eq!(
+        &input[..14],
+        &[
+            0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5
+        ]
+    );
+    assert_eq!(&input[14..22], b"dhcp-end");
+    assert!(input[22..60].iter().all(|b| *b == 0));
+    serial::line(out, "INFO", format_args!("dhcp final quiet gate: OK"));
     interface.into_device()
 }
 

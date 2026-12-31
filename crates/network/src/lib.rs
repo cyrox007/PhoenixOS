@@ -7,6 +7,7 @@
 //! Протоколы Ethernet, ARP и IP находятся выше этого слоя.
 
 pub mod arp;
+pub mod dhcpv4;
 pub mod ethernet;
 pub mod icmpv4;
 pub mod ipv4;

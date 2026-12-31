@@ -998,7 +998,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         "INFO",
         format_args!(
-            "virtio net shutdown: OK pages={returned} tx=46 rx=69 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 invalid_rx=22 wrong_port=1"
+            "virtio net shutdown: OK pages={returned} tx=50 rx=84 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 ndp=2 icmpv6=2 invalid_rx=31 wrong_port=1"
         ),
     );
 
@@ -3568,6 +3568,171 @@ fn ipv6_virtual_probe(
     assert_eq!(&input[14..22], b"ipv6-end");
     assert!(input[22..60].iter().all(|b| *b == 0));
     serial::line(out, "INFO", format_args!("ipv6 final quiet gate: OK"));
+    icmpv6_ndp_virtual_probe(interface.into_device(), input, out, wait_frame)
+}
+
+#[inline(never)]
+fn icmpv6_ndp_virtual_probe(
+    device: virtio_net::ActiveNet,
+    input: &mut [u8],
+    out: &mut serial::Com1,
+    wait_frame: fn(
+        &mut phoenix_network::NetworkInterface<virtio_net::ActiveNet>,
+        &mut [u8],
+    ) -> usize,
+) -> virtio_net::ActiveNet {
+    use phoenix_network::{
+        MacAddress, NetworkInterface,
+        icmpv6::{self, Echo, Kind},
+        ipv6::Address,
+        ndp::{Error as NdError, Outcome, Resolver},
+    };
+    let mut interface = NetworkInterface::new(device);
+    let local = Address::new([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]).unwrap();
+    let remote = Address::new([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]).unwrap();
+    let remote_mac = MacAddress::new([2, 0, 0, 0, 0, 2]).unwrap();
+    let mut resolver = Resolver::new(local, interface.info().mac_address(), remote).unwrap();
+    serial::line(out, "INFO", format_args!("ndp initial ready: OK"));
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(
+        resolver.receive(&mut interface, &input[..n]),
+        Err(NdError::Unexpected)
+    );
+    assert!(matches!(resolver.peer(), Err(NdError::NotResolved)));
+    resolver.solicit(&mut interface).expect("NDP NS");
+    serial::line(
+        out,
+        "INFO",
+        format_args!("ndp unsolicited rejected and solicitation sent: OK"),
+    );
+    for (error, marker) in [
+        (NdError::Checksum, "ndp checksum rejected: OK"),
+        (NdError::Hop, "ndp hop rejected: OK"),
+        (NdError::Option, "ndp option rejected: OK"),
+        (NdError::WrongPeer, "ndp target rejected: OK"),
+        (
+            NdError::Packet(phoenix_network::ipv6::Error::Truncated),
+            "ndp truncated rejected: OK",
+        ),
+        (NdError::Option, "ndp mac mismatch rejected: OK"),
+        (NdError::Flags, "ndp flags rejected: OK"),
+    ] {
+        let n = wait_frame(&mut interface, input);
+        assert_eq!(resolver.receive(&mut interface, &input[..n]), Err(error));
+        assert!(matches!(resolver.peer(), Err(NdError::NotResolved)));
+        serial::line(out, "INFO", format_args!("{marker}"));
+    }
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(
+        resolver.receive(&mut interface, &input[..n]),
+        Ok(Outcome::Resolved(remote_mac))
+    );
+    let peer = resolver.peer().expect("NDP resolved peer");
+    serial::line(
+        out,
+        "INFO",
+        format_args!("ndp solicited neighbor accepted: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(
+        resolver.receive(&mut interface, &input[..n]),
+        Ok(Outcome::Replied)
+    );
+    assert_eq!(resolver.peer(), Ok(peer));
+    serial::line(
+        out,
+        "INFO",
+        format_args!("ndp multicast solicitation answered: OK"),
+    );
+    let mut msg = [0; 64];
+    let mut packet = [0; 128];
+    let mut frame = [0; 160];
+    let n = wait_frame(&mut interface, input);
+    let incoming = peer.receive(&input[..n]).expect("ICMPv6 frame");
+    assert_eq!(incoming.header.next_header, icmpv6::NEXT_HEADER);
+    let echo = Echo::parse(remote, local, incoming.payload).expect("ICMPv6 request");
+    assert_eq!(
+        echo,
+        Echo {
+            kind: Kind::Request,
+            identifier: 0x4321,
+            sequence: 2,
+            data: b"even"
+        }
+    );
+    let n = Echo {
+        kind: Kind::Reply,
+        ..echo
+    }
+    .write(local, remote, &mut msg)
+    .unwrap();
+    peer.send(
+        &mut interface,
+        icmpv6::NEXT_HEADER,
+        0,
+        0,
+        64,
+        &msg[..n],
+        &mut packet,
+        &mut frame,
+    )
+    .unwrap();
+    serial::line(out, "INFO", format_args!("icmpv6 host echo answered: OK"));
+    let n = wait_frame(&mut interface, input);
+    const GATE_HEADER: [u8; 14] = [
+        0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5,
+    ];
+    assert_eq!(n, 60);
+    assert_eq!(&input[..14], &GATE_HEADER);
+    assert_eq!(&input[14..22], b"ndp-ping");
+    assert!(input[22..60].iter().all(|b| *b == 0));
+    let n = Echo {
+        kind: Kind::Request,
+        identifier: 0x1234,
+        sequence: 1,
+        data: b"odd",
+    }
+    .write(local, remote, &mut msg)
+    .unwrap();
+    peer.send(
+        &mut interface,
+        icmpv6::NEXT_HEADER,
+        0,
+        0,
+        64,
+        &msg[..n],
+        &mut packet,
+        &mut frame,
+    )
+    .unwrap();
+    serial::line(out, "INFO", format_args!("icmpv6 guest echo sent: OK"));
+    let n = wait_frame(&mut interface, input);
+    let incoming = peer.receive(&input[..n]).unwrap();
+    assert_eq!(incoming.header.next_header, icmpv6::NEXT_HEADER);
+    assert_eq!(
+        Echo::parse(remote, local, incoming.payload),
+        Err(icmpv6::Error::Checksum)
+    );
+    serial::line(out, "INFO", format_args!("icmpv6 checksum rejected: OK"));
+    let n = wait_frame(&mut interface, input);
+    let incoming = peer.receive(&input[..n]).unwrap();
+    assert_eq!(incoming.header.next_header, icmpv6::NEXT_HEADER);
+    assert_eq!(
+        Echo::parse(remote, local, incoming.payload),
+        Ok(Echo {
+            kind: Kind::Reply,
+            identifier: 0x1234,
+            sequence: 1,
+            data: b"odd"
+        })
+    );
+    serial::line(out, "INFO", format_args!("icmpv6 exact echo received: OK"));
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(n, 60);
+    assert_eq!(&input[..14], &GATE_HEADER);
+    assert_eq!(&input[14..21], b"ndp-end");
+    assert!(input[21..60].iter().all(|b| *b == 0));
+    serial::line(out, "INFO", format_args!("icmpv6 ndp final quiet gate: OK"));
     interface.into_device()
 }
 

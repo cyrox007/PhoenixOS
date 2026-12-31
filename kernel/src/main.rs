@@ -476,6 +476,101 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             format_args!("virtio net RX: OK seq={sequence} bytes=64 buffer_retry=1"),
         );
     }
+    // Настоящий ARP поверх того же NetworkInterface и виртуальной линии.
+    // Адреса TEST-NET-1 принадлежат только изолированной тестовой паре.
+    use phoenix_network::arp::{ArpError, Ipv4Address, ReceiveOutcome, Resolution, Resolver};
+    let local_ip = Ipv4Address::new([192, 0, 2, 1]).unwrap();
+    let peer_ip = Ipv4Address::new([192, 0, 2, 2]).unwrap();
+    let local_mac = interface.info().mac_address();
+    let peer_mac = phoenix_network::MacAddress::new(host_mac).unwrap();
+    let mut arp = Resolver::<2>::new(local_ip, local_mac);
+    let mut scratch = [0; 60];
+    let mut queued = false;
+    for _ in 0..120_000_000_u32 {
+        match arp.resolve(&mut interface, peer_ip, 0, &mut scratch) {
+            Ok(Resolution::RequestSent) => {
+                queued = true;
+                break;
+            }
+            Err(ArpError::Network(phoenix_network::NetworkError::WouldBlock)) => {
+                core::hint::spin_loop()
+            }
+            result => panic!("ARP request: {result:?}"),
+        }
+    }
+    assert!(queued, "ARP request TX timeout");
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio arp request ready: OK"),
+    );
+    let mut arp_frame = [0; 64];
+    let mut resolved = false;
+    for _ in 0..120_000_000_u32 {
+        match interface
+            .poll_receive(&mut arp_frame)
+            .expect("ARP reply RX")
+        {
+            None => core::hint::spin_loop(),
+            Some(60) => {
+                assert_eq!(
+                    arp.handle_frame(&mut interface, &arp_frame[..60], 1, &mut scratch),
+                    Ok(ReceiveOutcome::Resolved {
+                        ip: peer_ip,
+                        mac: peer_mac
+                    })
+                );
+                resolved = true;
+                break;
+            }
+            length => panic!("неожиданная длина ARP: {length:?}"),
+        }
+    }
+    assert!(resolved, "ARP reply RX timeout");
+    assert_eq!(
+        arp.resolve(&mut interface, peer_ip, 2, &mut scratch),
+        Ok(Resolution::Resolved(peer_mac))
+    );
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio arp resolved: OK cached=1 bytes=60"),
+    );
+    let mut request_received = false;
+    for _ in 0..120_000_000_u32 {
+        match interface
+            .poll_receive(&mut arp_frame)
+            .expect("ARP request RX")
+        {
+            None => core::hint::spin_loop(),
+            Some(60) => {
+                request_received = true;
+                break;
+            }
+            length => panic!("неожиданная длина ARP запроса: {length:?}"),
+        }
+    }
+    assert!(request_received, "ARP request RX timeout");
+    let mut replied = false;
+    for _ in 0..120_000_000_u32 {
+        match arp.handle_frame(&mut interface, &arp_frame[..60], 3, &mut scratch) {
+            Ok(ReceiveOutcome::Replied) => {
+                replied = true;
+                break;
+            }
+            Err(ArpError::Network(phoenix_network::NetworkError::WouldBlock)) => {
+                core::hint::spin_loop()
+            }
+            result => panic!("ARP reply: {result:?}"),
+        }
+    }
+    assert!(replied, "ARP reply TX timeout");
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio arp reply queued: OK bytes=60"),
+    );
+
     let mut active_net = interface.into_device();
     let mut completed = false;
     for _ in 0..120_000_000_u32 {
@@ -496,7 +591,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial::line(
         &mut out,
         "INFO",
-        format_args!("virtio net shutdown: OK pages={returned} tx=10 rx=10 wrap=1"),
+        format_args!("virtio net shutdown: OK pages={returned} tx=12 rx=12 wrap=1 arp=2"),
     );
 
     let (nvme_launch, nvme_cap) = unsafe { nvme_driver::probe(nvme, &mut page_table, &mut frames) }

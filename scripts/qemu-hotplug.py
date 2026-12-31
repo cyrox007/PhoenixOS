@@ -291,17 +291,57 @@ def read_exact(connection, length):
     return bytes(data)
 
 
+def expect_net_frame(connection, expected, label):
+    length = struct.unpack("!I", read_exact(connection, 4))[0]
+    if length != len(expected) or read_exact(connection, length) != expected:
+        raise RuntimeError(f"VirtIO-net: несовпадение кадра {label}, длина {length}")
+
+
+def send_net_frame(connection, frame):
+    connection.sendall(struct.pack("!I", len(frame)) + frame)
+
+
 def exchange_net_frame(connection, sequence):
     guest = bytes.fromhex("525400123456")
     host = bytes.fromhex("020000000002")
     payload = bytes(sequence ^ i for i in range(14, 64))
     expected = host + guest + b"\x88\xb5" + payload
-    length = struct.unpack("!I", read_exact(connection, 4))[0]
-    if length != len(expected) or read_exact(connection, length) != expected:
-        raise RuntimeError(f"VirtIO-net: несовпадение кадра TX, номер {sequence}, длина {length}")
+    expect_net_frame(connection, expected, f"TX seq={sequence}")
     reply = guest + host + b"\x88\xb5" + bytes(byte ^ 0xa5 for byte in payload)
-    connection.sendall(struct.pack("!I", len(reply)) + reply)
+    send_net_frame(connection, reply)
     print(f"VirtIO-net host frame: OK seq={sequence} tx=64 rx=64", flush=True)
+
+
+def arp_frame(sender_mac, sender_ip, target_mac, target_ip, opcode):
+    """Independent exact Ethernet/ARP host fixture, no IP sockets or OS ARP."""
+    destination = bytes([255] * 6) if opcode == 1 else target_mac
+    header = destination + sender_mac + b"\x08\x06"
+    payload = struct.pack("!HHBBH", 1, 0x0800, 6, 4, opcode)
+    payload += sender_mac + sender_ip + target_mac + target_ip
+    return (header + payload).ljust(60, b"\x00")
+
+
+def exchange_arp_request(connection):
+    guest = bytes.fromhex("525400123456")
+    host = bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+    expect_net_frame(connection, arp_frame(guest, guest_ip, bytes(6), host_ip, 1), "ARP request")
+    send_net_frame(connection, arp_frame(host, host_ip, guest, guest_ip, 2))
+    print("ARP host request/reply: OK guest_request=60 host_reply=60", flush=True)
+
+
+def send_arp_request_to_guest(connection):
+    host = bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+    send_net_frame(connection, arp_frame(host, host_ip, bytes(6), guest_ip, 1))
+
+
+def expect_guest_arp_reply(connection):
+    guest = bytes.fromhex("525400123456")
+    host = bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+    expect_net_frame(connection, arp_frame(guest, guest_ip, host, host_ip, 2), "ARP reply")
+    print("ARP host verified guest reply: OK host_request=60 guest_reply=60", flush=True)
 
 
 def main():
@@ -331,6 +371,7 @@ def main():
         )
         net_guest.close()
         net_count = 0
+        arp_stage = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -366,6 +407,21 @@ def main():
                             raise RuntimeError("VirtIO-net: повтор или нарушение порядка кадров")
                         exchange_net_frame(net_host, sequence)
                         net_count += 1
+                    if "virtio arp request ready: OK" in line:
+                        if net_count != 10 or arp_stage != 0:
+                            raise RuntimeError("ARP: повтор или нарушение порядка запроса")
+                        exchange_arp_request(net_host)
+                        arp_stage = 1
+                    if "virtio arp resolved: OK cached=1" in line:
+                        if arp_stage != 1:
+                            raise RuntimeError("ARP: нарушение порядка разрешения")
+                        send_arp_request_to_guest(net_host)
+                        arp_stage = 2
+                    if "virtio arp reply queued: OK" in line:
+                        if arp_stage != 2:
+                            raise RuntimeError("ARP: повтор или преждевременный ответ")
+                        expect_guest_arp_reply(net_host)
+                        arp_stage = 3
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -493,8 +549,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10:
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста")
+            if net_count != 10 or arp_stage != 3:
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста и полного ARP обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

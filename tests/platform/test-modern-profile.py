@@ -118,6 +118,28 @@ class ModernProfileTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 QEMU.exchange_net_frame(host, sequence)
 
+    def test_host_arp_exact_request_and_reply(self):
+        guest_mac = bytes.fromhex("525400123456")
+        host_mac = bytes.fromhex("020000000002")
+        guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+        # Independent literal request bytes including deterministic zero padding.
+        request = bytes.fromhex("ffffffffffff52540012345608060001080006040001525400123456c0000201000000000000c0000202") + bytes(18)
+        host, guest = socket.socketpair()
+        with host, guest:
+            host.settimeout(1)
+            guest.settimeout(1)
+            QEMU.send_net_frame(guest, request)
+            QEMU.exchange_arp_request(host)
+            QEMU.expect_net_frame(guest, QEMU.arp_frame(host_mac, host_ip, guest_mac, guest_ip, 2), "fixture reply")
+            QEMU.send_arp_request_to_guest(host)
+            QEMU.expect_net_frame(guest, QEMU.arp_frame(host_mac, host_ip, bytes(6), guest_ip, 1), "fixture request")
+            QEMU.send_net_frame(guest, QEMU.arp_frame(guest_mac, guest_ip, host_mac, host_ip, 2))
+            QEMU.expect_guest_arp_reply(host)
+            # A retransmitted old request is not an accepted reply.
+            QEMU.send_net_frame(guest, request)
+            with self.assertRaises(RuntimeError):
+                QEMU.expect_guest_arp_reply(host)
+
     def test_pflash_required_for_both_firmware_regions(self):
         missing = list(self.arguments)
         index = next(

@@ -228,6 +228,7 @@ impl<D: NetworkDevice> Service<D> {
                 Error::NotReady
             }
             tcp::Error::State => Error::State,
+            tcp::Error::Length => Error::Length,
             tcp::Error::Clock | tcp::Error::Expired => Error::Reset,
             _ => Error::Transport,
         }
@@ -357,7 +358,8 @@ impl<D: NetworkDevice> Service<D> {
         let mut e = self.slots[i].entry.unwrap();
         if e.kind == Kind::Datagram {
             let ep =
-                udp::Endpoint::new(self.arp.local_ip(), self.arp.local_mac(), e.local.unwrap());
+                udp::Endpoint::new(self.arp.local_ip(), self.arp.local_mac(), e.local.unwrap())
+                    .with_pinned_peer(self.peer_mac);
             let mut scratch = udp::Scratch::new();
             match ep.send(
                 &mut self.interface,
@@ -524,6 +526,15 @@ impl<D: NetworkDevice> Service<D> {
     /// Одно RX и не более одного tick на каждый активный TCP slot.
     /// Отрицательные пакеты не изменяют состояние; RX TCP без места не ACK.
     pub fn pump(&mut self, now: u64) -> Result<(), Error> {
+        if self.pump_rx(now)? {
+            self.pump_ticks(now)?;
+        }
+        Ok(())
+    }
+
+    /// False only when a TCP output WouldBlock defers RX; skip ticks just as
+    /// before so no extra transmissions compete with that deferred packet.
+    fn pump_rx(&mut self, now: u64) -> Result<bool, Error> {
         let mut input = [0; ethernet::MAX_FRAME_LEN];
         let length = if let Some(d) = self.deferred.take() {
             let i = d.handle.slot as usize;
@@ -542,120 +553,149 @@ impl<D: NetworkDevice> Service<D> {
                 .poll_receive(&mut input)
                 .map_err(|_| Error::Transport)?
         };
-        if let Some(n) = length {
-            if let Ok(frame) = ethernet::Frame::parse(&input[..n]) {
-                if frame.ether_type == ethernet::ETHERTYPE_ARP {
-                    let mut scratch = [0; 60];
-                    let _ =
-                        self.arp
-                            .handle_frame(&mut self.interface, &input[..n], now, &mut scratch);
-                } else if frame.ether_type == ethernet::ETHERTYPE_IPV4
-                    && frame.source == self.peer_mac
-                    && frame.destination == self.arp.local_mac().octets()
-                {
-                    if let Ok(packet) = ipv4::Packet::parse(frame.payload) {
-                        if packet.header.source == self.peer_ip
-                            && packet.header.destination == self.arp.local_ip()
-                        {
-                            for i in 0..CAPACITY {
-                                let Some(mut e) = self.slots[i].entry else {
-                                    continue;
-                                };
-                                if !matches!(
-                                    e.status,
-                                    Status::Connecting | Status::Listening | Status::Connected
-                                ) {
-                                    continue;
-                                }
-                                if e.kind == Kind::Datagram
-                                    && packet.header.protocol == ipv4::PROTOCOL_UDP
-                                {
-                                    if let Ok(d) = udp::Datagram::parse(
-                                        self.peer_ip,
-                                        self.arp.local_ip(),
-                                        packet.payload,
-                                    ) {
-                                        if Some(d.destination_port) == e.local
-                                            && NonZeroU16::new(d.source_port) == e.peer
-                                        {
-                                            if e.rx_len.is_none() && d.data.len() <= BUFFER_LEN {
-                                                e.rx[..d.data.len()].copy_from_slice(d.data);
-                                                e.rx_len = Some(d.data.len());
-                                                self.slots[i].entry = Some(e);
-                                            }
-                                            break;
-                                        }
-                                    }
-                                } else if e.kind == Kind::Stream
-                                    && packet.header.protocol == ipv4::PROTOCOL_TCP
-                                {
-                                    let ep = self.tcp_endpoint(&e)?;
-                                    if let Ok(Some(s)) = ep.receive(&input[..n]) {
-                                        if !s.data.is_empty() && e.rx_len.is_some() {
-                                            break;
-                                        }
-                                        let mut c = e.connection.unwrap();
-                                        let result = c.receive(s, now, |seg| {
-                                            Self::tx_tcp(
-                                                &mut self.interface,
-                                                &mut self.arp,
-                                                &ep,
-                                                &mut self.ip_id,
-                                                now,
-                                                seg,
-                                            )
-                                        });
-                                        if let Ok(event) = result {
-                                            match event {
-                                                tcp::Event::Connected => {
-                                                    if e.status == Status::Connecting {
-                                                        e.status = Status::Connected;
-                                                    }
-                                                }
-                                                tcp::Event::Data(data)
-                                                | tcp::Event::PeerClosed(data) => {
-                                                    if !data.is_empty() {
-                                                        e.rx[..data.len()].copy_from_slice(data);
-                                                        e.rx_len = Some(data.len());
-                                                    }
-                                                    if matches!(event, tcp::Event::PeerClosed(_)) {
-                                                        e.eof = true;
-                                                    }
-                                                    if e.status == Status::Connecting {
-                                                        e.status = Status::Connected;
-                                                    }
-                                                }
-                                                tcp::Event::Reset | tcp::Event::Timeout => {
-                                                    e.rx.fill(0);
-                                                    e.rx_len = None;
-                                                    e.eof = false;
-                                                }
-                                                _ => {}
-                                            }
-                                            e.connection = Some(c);
-                                            self.slots[i].entry = Some(e);
-                                        } else if matches!(
-                                            result,
-                                            Err(tcp::Error::Output(tcp::EndpointError::Network(
-                                                NetworkError::WouldBlock
-                                            )))
-                                        ) {
-                                            self.deferred = Some(Deferred {
-                                                bytes: input,
-                                                len: n,
-                                                handle: self.handle(i),
-                                            });
-                                            return Ok(());
-                                        }
-                                        break;
-                                    }
-                                }
+        let Some(n) = length else { return Ok(true) };
+        let Ok(frame) = ethernet::Frame::parse(&input[..n]) else {
+            return Ok(true);
+        };
+        if frame.ether_type == ethernet::ETHERTYPE_ARP {
+            let mut scratch = [0; 60];
+            let _ = self
+                .arp
+                .handle_frame(&mut self.interface, &input[..n], now, &mut scratch);
+            return Ok(true);
+        }
+        if frame.ether_type != ethernet::ETHERTYPE_IPV4
+            || frame.source != self.peer_mac
+            || frame.destination != self.arp.local_mac().octets()
+        {
+            return Ok(true);
+        }
+        let Ok(packet) = ipv4::Packet::parse(frame.payload) else {
+            return Ok(true);
+        };
+        if packet.header.source != self.peer_ip || packet.header.destination != self.arp.local_ip()
+        {
+            return Ok(true);
+        }
+        match packet.header.protocol {
+            ipv4::PROTOCOL_UDP => {
+                self.receive_udp(packet.payload);
+                Ok(true)
+            }
+            ipv4::PROTOCOL_TCP => self.receive_tcp(input, n, now),
+            _ => Ok(true),
+        }
+    }
+
+    fn receive_udp(&mut self, payload: &[u8]) {
+        let Ok(d) = udp::Datagram::parse(self.peer_ip, self.arp.local_ip(), payload) else {
+            return;
+        };
+        for i in 0..CAPACITY {
+            let Some(mut e) = self.slots[i].entry else {
+                continue;
+            };
+            if e.kind != Kind::Datagram
+                || !matches!(
+                    e.status,
+                    Status::Connecting | Status::Listening | Status::Connected
+                )
+                || Some(d.destination_port) != e.local
+                || NonZeroU16::new(d.source_port) != e.peer
+            {
+                continue;
+            }
+            if e.rx_len.is_none() && d.data.len() <= BUFFER_LEN {
+                e.rx[..d.data.len()].copy_from_slice(d.data);
+                e.rx_len = Some(d.data.len());
+                self.slots[i].entry = Some(e);
+            }
+            return;
+        }
+    }
+
+    fn receive_tcp(
+        &mut self,
+        input: [u8; ethernet::MAX_FRAME_LEN],
+        n: usize,
+        now: u64,
+    ) -> Result<bool, Error> {
+        for i in 0..CAPACITY {
+            let Some(mut e) = self.slots[i].entry else {
+                continue;
+            };
+            if e.kind != Kind::Stream
+                || !matches!(
+                    e.status,
+                    Status::Connecting | Status::Listening | Status::Connected
+                )
+            {
+                continue;
+            }
+            let ep = self.tcp_endpoint(&e)?;
+            let Ok(Some(s)) = ep.receive(&input[..n]) else {
+                continue;
+            };
+            if !s.data.is_empty() && e.rx_len.is_some() {
+                return Ok(true);
+            }
+            let mut c = e.connection.unwrap();
+            let result = c.receive(s, now, |seg| {
+                Self::tx_tcp(
+                    &mut self.interface,
+                    &mut self.arp,
+                    &ep,
+                    &mut self.ip_id,
+                    now,
+                    seg,
+                )
+            });
+            match result {
+                Ok(event) => {
+                    match event {
+                        tcp::Event::Connected => {
+                            if e.status == Status::Connecting {
+                                e.status = Status::Connected;
                             }
                         }
+                        tcp::Event::Data(data) | tcp::Event::PeerClosed(data) => {
+                            if !data.is_empty() {
+                                e.rx[..data.len()].copy_from_slice(data);
+                                e.rx_len = Some(data.len());
+                            }
+                            if matches!(event, tcp::Event::PeerClosed(_)) {
+                                e.eof = true;
+                            }
+                            if e.status == Status::Connecting {
+                                e.status = Status::Connected;
+                            }
+                        }
+                        tcp::Event::Reset | tcp::Event::Timeout => {
+                            e.rx.fill(0);
+                            e.rx_len = None;
+                            e.eof = false;
+                        }
+                        _ => {}
                     }
+                    e.connection = Some(c);
+                    self.slots[i].entry = Some(e);
                 }
+                Err(tcp::Error::Output(tcp::EndpointError::Network(NetworkError::WouldBlock))) => {
+                    self.deferred = Some(Deferred {
+                        bytes: input,
+                        len: n,
+                        handle: self.handle(i),
+                    });
+                    return Ok(false);
+                }
+                Err(_) => {}
             }
+            return Ok(true);
         }
+        Ok(true)
+    }
+
+    fn pump_ticks(&mut self, now: u64) -> Result<(), Error> {
         for i in 0..CAPACITY {
             let Some(mut e) = self.slots[i].entry else {
                 continue;
@@ -745,6 +785,9 @@ mod tests {
         }
     }
     fn service() -> Service<Device> {
+        service_with_cached_mac(mac(2))
+    }
+    fn service_with_cached_mac(cached_mac: MacAddress) -> Service<Device> {
         let mut iface = NetworkInterface::new(Device::new());
         let mut arp = Resolver::<2>::new(ip(1), mac(1));
         let mut work = [0; 60];
@@ -753,14 +796,14 @@ mod tests {
             Ok(crate::arp::Resolution::RequestSent)
         );
         let mut reply = [0; 60];
-        Packet::reply(mac(2), ip(2), mac(1), ip(1))
+        Packet::reply(cached_mac, ip(2), mac(1), ip(1))
             .write_frame(&mut reply)
             .unwrap();
         assert_eq!(
             arp.handle_frame(&mut iface, &reply, 1, &mut work),
             Ok(ReceiveOutcome::Resolved {
                 ip: ip(2),
-                mac: mac(2)
+                mac: cached_mac
             })
         );
         match Service::new(iface, arp, ip(2), mac(2), 1000, 0x2601) {
@@ -842,6 +885,112 @@ mod tests {
         let result = (dev.tx, dev.tx_len);
         s.interface = NetworkInterface::new(dev);
         result
+    }
+    #[test]
+    fn udp_rejects_resolved_unpinned_peer_before_payload_tx() {
+        let mut s = service_with_cached_mac(mac(3));
+        let h = s.create(1, Kind::Datagram).unwrap();
+        s.bind(1, h, port(9200)).unwrap();
+        s.connect(1, h, ip(2), port(9201), 2).unwrap();
+        let before = transmitted(&mut s);
+        let id = s.ip_id;
+        assert_eq!(s.send(1, h, b"private", 2), Err(Error::Transport));
+        assert_eq!(s.send(1, h, b"private", 2), Err(Error::Transport));
+        assert_eq!(transmitted(&mut s), before);
+        assert_eq!(s.ip_id, id);
+    }
+    #[test]
+    fn tcp_oversize_negotiated_mss_is_permanent_length_error() {
+        let mut s = service();
+        let h = s.create(1, Kind::Stream).unwrap();
+        s.bind(1, h, port(9300)).unwrap();
+        assert_eq!(s.connect(1, h, ip(2), port(9301), 2), Err(Error::NotReady));
+        let mut msg = [0; 1480];
+        let n = tcp::Segment {
+            source_port: port(9301),
+            destination_port: port(9300),
+            sequence: 2000,
+            acknowledgement: 1001,
+            flags: tcp::SYN | tcp::ACK,
+            window: 512,
+            mss: Some(port(4)),
+            data: &[],
+        }
+        .write(ip(2), ip(1), &mut msg)
+        .unwrap();
+        inject(&mut s, wire(ipv4::PROTOCOL_TCP, &msg[..n]));
+        assert_eq!(s.connect(1, h, ip(2), port(9301), 2), Ok(()));
+        let before = transmitted(&mut s);
+        let id = s.ip_id;
+        assert_eq!(s.send(1, h, b"12345", 2), Err(Error::Length));
+        assert_eq!(s.send(1, h, b"12345", 2), Err(Error::Length));
+        assert_eq!(transmitted(&mut s), before);
+        assert_eq!(s.ip_id, id);
+        assert_eq!(s.send(1, h, b"1234", 2), Ok(4));
+    }
+    #[test]
+    fn tcp_transient_window_remains_not_ready_then_recovers() {
+        let mut s = service();
+        let h = s.create(1, Kind::Stream).unwrap();
+        s.bind(1, h, port(9300)).unwrap();
+        assert_eq!(s.connect(1, h, ip(2), port(9301), 2), Err(Error::NotReady));
+        let m = |window, flags| {
+            let mut msg = [0; 1480];
+            let n = tcp::Segment {
+                source_port: port(9301),
+                destination_port: port(9300),
+                sequence: if flags & tcp::SYN != 0 { 2000 } else { 2001 },
+                acknowledgement: 1001,
+                flags,
+                window,
+                mss: if flags & tcp::SYN != 0 {
+                    Some(port(4))
+                } else {
+                    None
+                },
+                data: &[],
+            }
+            .write(ip(2), ip(1), &mut msg)
+            .unwrap();
+            wire(ipv4::PROTOCOL_TCP, &msg[..n])
+        };
+        inject(&mut s, m(2, tcp::SYN | tcp::ACK));
+        assert_eq!(s.connect(1, h, ip(2), port(9301), 2), Ok(()));
+        let before = transmitted(&mut s);
+        let id = s.ip_id;
+        assert_eq!(s.send(1, h, b"1234", 2), Err(Error::NotReady));
+        assert_eq!(transmitted(&mut s), before);
+        assert_eq!(s.ip_id, id);
+        inject(&mut s, m(4, tcp::ACK));
+        assert_eq!(s.send(1, h, b"1234", 3), Ok(4));
+        assert_eq!(s.send(1, h, b"1234", 3), Err(Error::NotReady)); // pending ACK
+        assert_eq!(s.send(1, h, b"12345", 3), Err(Error::Length)); // permanent
+    }
+    #[test]
+    fn malformed_rx_and_stale_deferred_do_not_skip_tcp_ticks() {
+        let mut s = service();
+        let h = s.create(1, Kind::Stream).unwrap();
+        s.bind(1, h, port(9300)).unwrap();
+        assert_eq!(s.connect(1, h, ip(2), port(9301), 2), Err(Error::NotReady));
+        let id = s.ip_id;
+        inject(&mut s, ([0; 1514], 14)); // malformed Ethernet
+        s.pump(1002).unwrap();
+        assert_eq!(s.ip_id, id.wrapping_add(1)); // SYN retransmission due
+        let mut invalid = h;
+        invalid.generation += 1;
+        s.deferred = Some(Deferred {
+            bytes: [0; ethernet::MAX_FRAME_LEN],
+            len: 14,
+            handle: invalid,
+        });
+        inject(
+            &mut s,
+            tcp_wire(9301, 9300, 2000, 1001, tcp::SYN | tcp::ACK, &[]),
+        );
+        s.pump(2002).unwrap(); // stale deferred consumes this RX turn; still ticks
+        assert_eq!(s.ip_id, id.wrapping_add(2));
+        assert!(s.deferred.is_none());
+        assert_eq!(s.connect(1, h, ip(2), port(9301), 2002), Ok(())); // queued valid RX remains
     }
     #[test]
     fn ownership_generation_quota_bind_and_cleanup() {

@@ -164,6 +164,7 @@ pub struct Request<'a> {
 }
 
 pub struct Endpoint {
+    pinned_peer: Option<MacAddress>,
     local_ip: Ipv4Address,
     local_mac: MacAddress,
     port: NonZeroU16,
@@ -171,10 +172,16 @@ pub struct Endpoint {
 impl Endpoint {
     pub const fn new(local_ip: Ipv4Address, local_mac: MacAddress, port: NonZeroU16) -> Self {
         Self {
+            pinned_peer: None,
             local_ip,
             local_mac,
             port,
         }
+    }
+
+    pub(crate) const fn with_pinned_peer(mut self, mac: MacAddress) -> Self {
+        self.pinned_peer = Some(mac);
+        self
     }
 
     /// Демультиплексирование единственного endpoint по MAC/IP/protocol/port.
@@ -233,6 +240,12 @@ impl Endpoint {
             Resolution::Resolved(mac) => mac,
             other => return Ok(SendOutcome::Arp(other)),
         };
+        if self
+            .pinned_peer
+            .is_some_and(|expected| expected != peer_mac)
+        {
+            return Err(EndpointError::AddressMismatch);
+        }
         let packet_len = ipv4::write_packet(
             ipv4::Header {
                 source: self.local_ip,

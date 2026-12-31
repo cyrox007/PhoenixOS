@@ -923,12 +923,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let seg = tcp_rx!();
     assert_eq!(
         tcp_conn.receive(seg, 9, tcp_tx!()),
-        Ok(tcp::Event::PeerClosed(&[]))
+        Ok(tcp::Event::PeerClosed(b"fin-tail"))
     );
     assert_eq!(tcp_conn.state(), tcp::State::TimeWait);
+    assert_eq!(tcp_conn.receive_next(), 218);
     serial::line(&mut out, "INFO", format_args!("virtio tcp time wait: OK"));
+    // Host deliberately repeats the same payload FIN as if the final ACK
+    // was lost. ACK only, no second PeerClosed/Data event.
     let seg = tcp_rx!();
     assert_eq!(tcp_conn.receive(seg, 10, tcp_tx!()), Ok(tcp::Event::Ack));
+    assert_eq!(tcp_conn.receive_next(), 218);
+    assert_eq!(tcp_conn.tick(60009, tcp_tx!()), Ok(tcp::Event::Ignored));
     assert_eq!(tcp_conn.tick(60010, tcp_tx!()), Ok(tcp::Event::Closed));
     assert_eq!(tcp_conn.state(), tcp::State::Closed);
     serial::line(

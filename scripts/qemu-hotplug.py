@@ -452,9 +452,11 @@ TCP_STAGES = [
     ("virtio tcp checksum rejected: OK", [], (0x4505, 210, 110, 24, b"gap", False)),
     ("virtio tcp gap rejected: OK", [(0x2506, 110, 209, 16, b"")], (0x4506, 209, 111, 24, b"badack", False)),
     ("virtio tcp future ack rejected: OK", [(0x2507, 110, 209, 16, b"")], (0x4507, 210, 0, 4, b"", False)),
-    ("virtio tcp foreign reset rejected fin queued: OK", [(0x2508, 110, 209, 17, b"")], (0x4508, 209, 111, 17, b"", False)),
-    ("virtio tcp time wait: OK", [(0x2509, 111, 210, 16, b"")], (0x4509, 209, 111, 17, b"", False)),
-    ("virtio tcp duplicate fin ack closed: OK", [(0x250a, 111, 210, 16, b"")], (0x450a, 300, 0, 2, b"", False)),
+    ("virtio tcp foreign reset rejected fin queued: OK", [(0x2508, 110, 209, 17, b"")], (0x4508, 209, 111, 25, b"fin-tail", False)),
+    # Verify but intentionally disregard the first final ACK on the peer side;
+    # repeat the original TCP sequence, flags and payload (new IPv4 ID only).
+    ("virtio tcp time wait: OK", [(0x2509, 111, 218, 16, b"")], (0x4509, 209, 111, 25, b"fin-tail", False)),
+    ("virtio tcp duplicate fin ack closed: OK", [(0x250a, 111, 218, 16, b"")], (0x450a, 300, 0, 2, b"", False)),
     ("virtio tcp passive synack ready: OK", [(0x250b, 500, 301, 18, b"")], (0x450b, 301, 501, 16, b"", False)),
     ("virtio tcp passive established: OK", [], (0x450c, 301, 0, 4, b"", False)),
     ("virtio tcp peer reset: OK", [], None),

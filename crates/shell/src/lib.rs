@@ -2,7 +2,8 @@
 
 use core::fmt::{self, Write};
 use phoenix_syscall_abi::{
-    INPUT_EVENT_DEVICE, INPUT_EVENT_KEY, INPUT_EVENT_MOUSE, InputEventRecord,
+    INPUT_EVENT_DEVICE, INPUT_EVENT_KEY, INPUT_EVENT_MOUSE, InputEventRecord, NetworkConsoleStatus,
+    NetworkLinkState,
 };
 
 pub const MAX_ARGUMENTS: usize = 8;
@@ -34,6 +35,8 @@ pub trait ShellIo {
     fn write(&mut self, bytes: &[u8]) -> Result<(), ()>;
     fn cat(&mut self, path: &str) -> Result<(), ()>;
     fn read_input(&mut self) -> Result<InputEventRecord, ()>;
+    fn network_status(&mut self) -> Result<NetworkConsoleStatus, ()>;
+    fn network_set_loopback(&mut self, enabled: bool) -> Result<(), ()>;
 }
 
 pub fn parse(line: &str) -> Result<Command<'_>, ParseError> {
@@ -65,6 +68,7 @@ pub fn execute<I: ShellIo>(command: Command<'_>, io: &mut I) -> i32 {
         "echo" => echo(command, io),
         "cat" => cat(command, io),
         "input" => read_input(command, io),
+        "net" => network(command, io),
         "true" => 0,
         "false" => 1,
         _ => {
@@ -77,7 +81,7 @@ pub fn execute<I: ShellIo>(command: Command<'_>, io: &mut I) -> i32 {
 }
 
 fn write_help<I: ShellIo>(io: &mut I) -> i32 {
-    let text = b"PhoenixOS shell\ncommands: help echo cat input true false\n";
+    let text = b"PhoenixOS shell\ncommands: help echo cat input net true false\n";
     if io.write(text).is_ok() { 0 } else { 1 }
 }
 
@@ -112,6 +116,67 @@ struct ShellWriter<'a, I: ShellIo>(&'a mut I);
 impl<I: ShellIo> Write for ShellWriter<'_, I> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.0.write(text.as_bytes()).map_err(|_| fmt::Error)
+    }
+}
+
+/// Local shell controls only the existing software loopback route; actual
+/// authorization and state checks remain in the kernel.
+fn network<I: ShellIo>(command: Command<'_>, io: &mut I) -> i32 {
+    match (
+        command.argument_count(),
+        command.argument(0),
+        command.argument(1),
+    ) {
+        (1, Some("status"), None) => {
+            let Ok(status) = io.network_status() else {
+                let _ = io.write(b"net: unavailable or no permission\n");
+                return 1;
+            };
+            let l = status.local_ipv4;
+            let p = status.peer_ipv4;
+            let link = match status.link {
+                NetworkLinkState::Unknown => "unknown",
+                NetworkLinkState::Down => "down",
+                NetworkLinkState::Up => "up",
+            };
+            let mut writer = ShellWriter(io);
+            if writeln!(
+                writer,
+                "net status loopback={} local={}.{}.{}.{} peer={}.{}.{}.{} link={}",
+                if status.loopback_enabled { "on" } else { "off" },
+                l[0],
+                l[1],
+                l[2],
+                l[3],
+                p[0],
+                p[1],
+                p[2],
+                p[3],
+                link
+            )
+            .is_ok()
+            {
+                0
+            } else {
+                1
+            }
+        }
+        (2, Some("loopback"), Some(value @ ("on" | "off"))) => {
+            if io.network_set_loopback(value == "on").is_err() {
+                let _ = io.write(b"net: busy, unavailable or no permission\n");
+                return 1;
+            }
+            let mut writer = ShellWriter(io);
+            if writeln!(writer, "net loopback={value}").is_ok() {
+                0
+            } else {
+                1
+            }
+        }
+        _ => {
+            let _ = io.write(b"usage: net status | net loopback on|off\n");
+            2
+        }
     }
 }
 
@@ -164,6 +229,9 @@ mod tests {
         cat_path: [u8; 32],
         cat_length: usize,
         input_event: Option<InputEventRecord>,
+        net_status: Option<NetworkConsoleStatus>,
+        net_updates: usize,
+        net_denied: bool,
     }
 
     impl TestIo {
@@ -174,6 +242,9 @@ mod tests {
                 cat_path: [0; 32],
                 cat_length: 0,
                 input_event: None,
+                net_status: None,
+                net_updates: 0,
+                net_denied: false,
             }
         }
 
@@ -204,6 +275,18 @@ mod tests {
 
         fn read_input(&mut self) -> Result<InputEventRecord, ()> {
             self.input_event.take().ok_or(())
+        }
+        fn network_status(&mut self) -> Result<NetworkConsoleStatus, ()> {
+            self.net_status.ok_or(())
+        }
+        fn network_set_loopback(&mut self, enabled: bool) -> Result<(), ()> {
+            self.net_updates += 1;
+            if self.net_denied {
+                return Err(());
+            }
+            let status = self.net_status.as_mut().ok_or(())?;
+            status.loopback_enabled = enabled;
+            Ok(())
         }
     }
 
@@ -279,5 +362,64 @@ mod tests {
             io.output(),
             b"input mouse source=2 buttons=1 dx=12 dy=-6 wheel=0 seq=8 lost=2\n"
         );
+    }
+    #[test]
+    fn network_console_exact_status_and_configuration() {
+        let mut io = TestIo::new();
+        io.net_status = Some(NetworkConsoleStatus {
+            loopback_enabled: true,
+            link: NetworkLinkState::Unknown,
+            local_ipv4: [192, 0, 2, 1],
+            peer_ipv4: [192, 0, 2, 2],
+        });
+        assert_eq!(execute(parse("net status").unwrap(), &mut io), 0);
+        assert_eq!(
+            io.output(),
+            b"net status loopback=on local=192.0.2.1 peer=192.0.2.2 link=unknown\n"
+        );
+        io.length = 0;
+        assert_eq!(execute(parse("net loopback off").unwrap(), &mut io), 0);
+        assert_eq!(io.output(), b"net loopback=off\n");
+        assert_eq!(io.net_updates, 1);
+        assert!(!io.net_status.unwrap().loopback_enabled);
+        io.length = 0;
+        assert_eq!(execute(parse("net loopback on").unwrap(), &mut io), 0);
+        assert!(io.net_status.unwrap().loopback_enabled);
+    }
+    #[test]
+    fn network_console_bad_inputs_do_not_call_configuration() {
+        let mut io = TestIo::new();
+        for cmd in [
+            "net",
+            "net status extra",
+            "net loopback",
+            "net loopback maybe",
+            "net loopback on extra",
+            "net ip 1.2.3.4",
+            "net ping 192.0.2.2",
+            "net remote",
+        ] {
+            io.length = 0;
+            assert_eq!(execute(parse(cmd).unwrap(), &mut io), 2);
+            assert_eq!(io.output(), b"usage: net status | net loopback on|off\n");
+        }
+        assert_eq!(io.net_updates, 0);
+    }
+    #[test]
+    fn network_console_denial_no_false_success() {
+        let mut io = TestIo::new();
+        assert_eq!(execute(parse("net status").unwrap(), &mut io), 1);
+        assert_eq!(io.output(), b"net: unavailable or no permission\n");
+        io.length = 0;
+        io.net_status = Some(NetworkConsoleStatus {
+            loopback_enabled: true,
+            link: NetworkLinkState::Down,
+            local_ipv4: [192, 0, 2, 1],
+            peer_ipv4: [192, 0, 2, 2],
+        });
+        io.net_denied = true;
+        assert_eq!(execute(parse("net loopback off").unwrap(), &mut io), 1);
+        assert_eq!(io.output(), b"net: busy, unavailable or no permission\n");
+        assert!(io.net_status.unwrap().loopback_enabled);
     }
 }

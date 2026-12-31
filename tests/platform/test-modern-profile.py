@@ -378,6 +378,23 @@ class ModernProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
                 QEMU.exchange_loopback_quiet(a)
 
+    def test_host_netconsole_quiet_gate(self):
+        a,b=socket.socketpair()
+        with a,b:
+            a.settimeout(1);b.settimeout(1)
+            QEMU.exchange_netconsole_quiet(a)
+            QEMU.expect_net_frame(b,QEMU.netconsole_end_gate(),"fixture netconsole gate")
+            self.assertEqual(QEMU.netconsole_end_gate()[14:24],b"netcfg-end")
+            self.assertEqual(len(QEMU.netconsole_end_gate()),60)
+            QEMU.send_net_frame(b,b"unexpected")
+            with self.assertRaisesRegex(RuntimeError,"неожиданный TX prefix="):
+                QEMU.exchange_netconsole_quiet(a)
+        a,b=socket.socketpair()
+        with a:
+            b.close()
+            with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
+                QEMU.exchange_netconsole_quiet(a)
+
     def test_pflash_required_for_both_firmware_regions(self):
         missing = list(self.arguments)
         index = next(

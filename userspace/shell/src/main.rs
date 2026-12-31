@@ -18,6 +18,7 @@ const FAILURE_PANIC: u64 = 126;
 
 struct RuntimeIo {
     input_capability: Option<PackedCapabilityHandle>,
+    network_capability: Option<PackedCapabilityHandle>,
 }
 
 impl ShellIo for RuntimeIo {
@@ -57,6 +58,13 @@ impl ShellIo for RuntimeIo {
         input_read(capability, &mut event).map_err(|_| ())?;
         Ok(event)
     }
+    fn network_status(&mut self) -> Result<phoenix_syscall_abi::NetworkConsoleStatus, ()> {
+        phoenix_user_runtime::network_status(self.network_capability.ok_or(())?).map_err(|_| ())
+    }
+    fn network_set_loopback(&mut self, enabled: bool) -> Result<(), ()> {
+        phoenix_user_runtime::network_set_loopback(self.network_capability.ok_or(())?, enabled)
+            .map_err(|_| ())
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -89,7 +97,8 @@ extern "C" fn program_main(info: *const ProcessStartInfo) -> u64 {
     };
 
     let mut io = RuntimeIo {
-        input_capability: input_capability_from_environment(info),
+        input_capability: capability_from_environment(info, b"PHOENIX_INPUT_CAP="),
+        network_capability: capability_from_environment(info, b"PHOENIX_NET_CONFIG_CAP="),
     };
     execute(command, &mut io) as u64
 }
@@ -97,7 +106,10 @@ extern "C" fn program_main(info: *const ProcessStartInfo) -> u64 {
 /// Возможность чтения передаётся только при запуске авторизованной
 /// оболочки. Наличие имени переменной само по себе не даёт полномочий:
 /// ядро повторно проверяет поколение, тип объекта и право READ.
-fn input_capability_from_environment(info: &ProcessStartInfo) -> Option<PackedCapabilityHandle> {
+fn capability_from_environment(
+    info: &ProcessStartInfo,
+    prefix: &[u8],
+) -> Option<PackedCapabilityHandle> {
     if info.environment_count == 0 || info.environment_vector == 0 {
         return None;
     }
@@ -113,7 +125,7 @@ fn input_capability_from_environment(info: &ProcessStartInfo) -> Option<PackedCa
         let bytes = unsafe {
             core::slice::from_raw_parts(argument.address as *const u8, argument.length as usize)
         };
-        if let Some(value) = bytes.strip_prefix(b"PHOENIX_INPUT_CAP=") {
+        if let Some(value) = bytes.strip_prefix(prefix) {
             return PackedCapabilityHandle::parse_hex(value);
         }
     }

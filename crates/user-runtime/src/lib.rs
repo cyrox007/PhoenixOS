@@ -239,6 +239,54 @@ pub fn socket_create(
     PackedSocketDescriptor::from_raw(invoke(SyscallRequest::socket_create(capability, kind))?)
         .ok_or(SyscallError { status: u64::MAX })
 }
+/// Read the live bounded service configuration; three register-only reads,
+/// not fabricated counters or a promise of general routing support.
+pub fn network_status(
+    capability: PackedCapabilityHandle,
+) -> Result<phoenix_syscall_abi::NetworkConsoleStatus, SyscallError> {
+    use phoenix_syscall_abi::{
+        NETWORK_GET_LOCAL_IPV4, NETWORK_GET_PEER_IPV4, NETWORK_GET_STATUS, NetworkConsoleStatus,
+    };
+    let flags = invoke(SyscallRequest::network_control(
+        capability,
+        NETWORK_GET_STATUS,
+        0,
+    ))?;
+    let local = invoke(SyscallRequest::network_control(
+        capability,
+        NETWORK_GET_LOCAL_IPV4,
+        0,
+    ))?;
+    let peer = invoke(SyscallRequest::network_control(
+        capability,
+        NETWORK_GET_PEER_IPV4,
+        0,
+    ))?;
+    NetworkConsoleStatus::decode(flags, local, peer).ok_or(SyscallError { status: u64::MAX })
+}
+pub fn network_set_loopback(
+    capability: PackedCapabilityHandle,
+    enabled: bool,
+) -> Result<(), SyscallError> {
+    invoke(SyscallRequest::network_control(
+        capability,
+        phoenix_syscall_abi::NETWORK_SET_LOOPBACK,
+        u64::from(enabled),
+    ))
+    .map(|_| ())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn phoenix_network_control(
+    capability: u64,
+    operation: u64,
+    value: u64,
+) -> RuntimeCallResult {
+    invoke_raw(SyscallRequest::network_control(
+        PackedCapabilityHandle::from_raw(capability),
+        operation,
+        value,
+    ))
+}
 pub fn socket_bind(h: PackedSocketDescriptor, port: u16) -> Result<(), SyscallError> {
     invoke(SyscallRequest::socket_bind(h, port)).map(|_| ())
 }

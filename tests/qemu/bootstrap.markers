@@ -48,8 +48,21 @@ loopback userspace cross owner send: OK
 loopback sender exit cleanup: OK
 loopback userspace cross owner receive: OK
 loopback CPL3 owner delivery cleanup: OK
+net status loopback=on local=192.0.2.1 peer=192.0.2.2
+network console socket cap denied: OK
+network console readonly cap denied: OK
+usage: net status | net loopback on|off
+network console busy retained: OK
+net loopback=off
+net status loopback=off local=192.0.2.1 peer=192.0.2.2
+network console disabled route denied: OK
+net loopback=on
+net status loopback=on local=192.0.2.1 peer=192.0.2.2
+network console loopback delivery restored: OK
+network console CPL3 config restored: OK
 socket final quiet gate: OK
 loopback final quiet gate: OK
+network console final quiet gate: OK
 dhcp discover sent: OK
 dhcp foreign xid rejected: OK
 dhcp bad options rejected: OK
@@ -72,7 +85,7 @@ dns answer accepted next query: OK
 dns negative reply third query: OK
 dns timeout late reply rejected: OK
 dns final quiet gate: OK
-virtio net shutdown: OK pages=8 tx=44 rx=59 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 dhcp=1 dns=1 invalid_rx=16 wrong_port=1
+virtio net shutdown: OK pages=8 tx=44 rx=60 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 invalid_rx=16 wrong_port=1
 reference edu driver: OK
 reference edu irq dma: OK
 graphics profile discovery: OK profile=virtio-gpu vendor=1af4 id=1050

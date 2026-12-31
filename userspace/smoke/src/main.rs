@@ -93,6 +93,24 @@ extern "C" fn program_main(info: *const ProcessStartInfo) -> u64 {
         };
         return loopback_receive(udp, stream);
     }
+    if info.environment_count == 0
+        && info.argument_count == 2
+        && vector_entry_matches(info.argument_vector, 0, b"--net-disabled")
+    {
+        let Some(cap) = hex_arg(info.argument_vector, 1) else {
+            return 180;
+        };
+        return network_config_probe(cap, false);
+    }
+    if info.environment_count == 0
+        && info.argument_count == 2
+        && vector_entry_matches(info.argument_vector, 0, b"--net-restored")
+    {
+        let Some(cap) = hex_arg(info.argument_vector, 1) else {
+            return 181;
+        };
+        return network_config_probe(cap, true);
+    }
     if info.argument_count != 2 || info.environment_count != 1 {
         return FAILURE_START_INFO;
     }
@@ -608,6 +626,49 @@ fn loopback_receive(udp: u64, stream: u64) -> u64 {
         177
     );
     // process_exit closes only these receiver-generation descriptors.
+    SUCCESS
+}
+
+fn network_config_probe(raw_cap: u64, enabled: bool) -> u64 {
+    use phoenix_syscall_abi::{PackedCapabilityHandle, SOCKET_DATAGRAM, SOCKET_STREAM};
+    use phoenix_user_runtime as rt;
+    let cap = PackedCapabilityHandle::from_raw(raw_cap);
+    // Ordinary socket capability must not read or modify configuration.
+    require_loop!(rt::network_status(cap).map_err(status) == Err(DENIED), 182);
+    require_loop!(
+        rt::network_set_loopback(cap, true).map_err(status) == Err(DENIED),
+        183
+    );
+    let udp = get_loop!(rt::socket_create(cap, SOCKET_DATAGRAM), 184);
+    get_loop!(rt::socket_bind(udp, 9920), 185);
+    if !enabled {
+        require_loop!(
+            rt::socket_connect(udp, LOOPBACK, 9920).map_err(status) == Err(DENIED),
+            186
+        );
+        let stream = get_loop!(rt::socket_create(cap, SOCKET_STREAM), 187);
+        get_loop!(rt::socket_bind(stream, 9921), 188);
+        require_loop!(
+            rt::socket_listen(stream, LOOPBACK, 9922).map_err(status) == Err(DENIED),
+            189
+        );
+        get_loop!(
+            rt::console_write(b"network console disabled route denied: OK\n"),
+            190
+        );
+        return SUCCESS;
+    }
+    get_loop!(rt::socket_connect(udp, LOOPBACK, 9920), 191);
+    require_loop!(rt::socket_send(udp, b"restored") == Ok(8), 192);
+    let mut buffer = [0; 8];
+    require_loop!(
+        rt::socket_recv(udp, &mut buffer) == Ok(8) && &buffer == b"restored",
+        193
+    );
+    get_loop!(
+        rt::console_write(b"network console loopback delivery restored: OK\n"),
+        194
+    );
     SUCCESS
 }
 

@@ -184,6 +184,7 @@ static CURRENT_MOUNT_TABLE: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_FILE_DESCRIPTORS: AtomicUsize = AtomicUsize::new(0);
 
 pub const SOCKET_CAPABILITY_OBJECT: u64 = 0x534f_434b_4554;
+pub const NETWORK_CONFIG_CAPABILITY_OBJECT: u64 = 0x4e45_5443_4647;
 pub type KernelSocketService = socket::Service<crate::virtio_net::ActiveNet>;
 static CURRENT_SOCKET_SERVICE: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_SOCKET_TIME: AtomicU64 = AtomicU64::new(0);
@@ -1138,6 +1139,7 @@ fn dispatch(request: SyscallRequest) -> SyscallReturn {
         SYSCALL_FILE_POLL => return dispatch_file_poll(request),
         SYSCALL_CONSOLE_WRITE => return dispatch_console_write(request),
         SYSCALL_INPUT_READ => return dispatch_input_read(request),
+        phoenix_syscall_abi::SYSCALL_NETWORK_CONTROL => return dispatch_network_control(request),
         SYSCALL_SOCKET_CREATE
         | SYSCALL_SOCKET_BIND
         | SYSCALL_SOCKET_CONNECT
@@ -1174,6 +1176,54 @@ fn socket_result(result: Option<Result<u64, socket::Error>>) -> SyscallReturn {
         Some(Err(_)) => syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS),
     }
 }
+/// Register-only command with its own object identity and rights; ordinary
+/// socket capability cannot administer the shared software route.
+fn dispatch_network_control(request: SyscallRequest) -> SyscallReturn {
+    use phoenix_syscall_abi::{
+        NETWORK_GET_LOCAL_IPV4, NETWORK_GET_PEER_IPV4, NETWORK_GET_STATUS, NETWORK_SET_LOOPBACK,
+        NETWORK_STATUS_LINK_SHIFT, NETWORK_STATUS_LOOPBACK_ENABLED,
+    };
+    let [raw, op, value, reserved1, reserved2, reserved3] = request.arguments;
+    if reserved1 != 0 || reserved2 != 0 || reserved3 != 0 {
+        return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS);
+    }
+    let rights = match op {
+        NETWORK_GET_STATUS | NETWORK_GET_LOCAL_IPV4 | NETWORK_GET_PEER_IPV4 if value == 0 => {
+            Rights::READ
+        }
+        NETWORK_SET_LOOPBACK if value <= 1 => Rights::READ.union(Rights::WRITE),
+        _ => return syscall_failure(SYSCALL_STATUS_BAD_ARGUMENTS),
+    };
+    let capability = PackedCapabilityHandle::from_raw(raw);
+    let authorized = with_current_process_capabilities(|set| {
+        matches!(
+        set.require(CapabilityHandle{slot:capability.slot(),generation:capability.generation()},rights),
+        Ok(cap) if cap.kind==ObjectKind::Device && cap.object.0==NETWORK_CONFIG_CAPABILITY_OBJECT)
+    });
+    if authorized != Some(true) {
+        return syscall_failure(SYSCALL_STATUS_ACCESS_DENIED);
+    }
+    socket_result(with_socket_context(|service, _| match op {
+        NETWORK_GET_STATUS => {
+            let link = match service.link_state() {
+                phoenix_network::LinkState::Unknown => 0,
+                phoenix_network::LinkState::Down => 1,
+                phoenix_network::LinkState::Up => 2,
+            };
+            Ok((link << NETWORK_STATUS_LINK_SHIFT)
+                | if service.loopback_enabled() {
+                    NETWORK_STATUS_LOOPBACK_ENABLED
+                } else {
+                    0
+                })
+        }
+        NETWORK_GET_LOCAL_IPV4 => Ok(u64::from(u32::from_be_bytes(service.local_ip().octets()))),
+        NETWORK_GET_PEER_IPV4 => Ok(u64::from(u32::from_be_bytes(service.peer_ip().octets()))),
+        NETWORK_SET_LOOPBACK => service.configure_loopback(value == 1).map(|_| 0),
+        _ => unreachable!(),
+    }))
+}
+
 fn dispatch_socket(request: SyscallRequest) -> SyscallReturn {
     let [a, b, c, d, e, f] = request.arguments;
     let used = match request.number {

@@ -104,6 +104,7 @@ pub struct Service<D: NetworkDevice> {
     isn: u32,
     ip_id: u16,
     deferred: Option<Deferred>,
+    loopback_enabled: bool,
 }
 impl<D: NetworkDevice> Service<D> {
     pub fn new(
@@ -129,11 +130,39 @@ impl<D: NetworkDevice> Service<D> {
             isn: isn_seed,
             ip_id,
             deferred: None,
+            loopback_enabled: true,
         })
     }
     pub const fn peer_ip(&self) -> Ipv4Address {
         self.peer_ip
     }
+    pub const fn local_ip(&self) -> Ipv4Address {
+        self.arp.local_ip()
+    }
+    pub fn link_state(&self) -> crate::LinkState {
+        self.interface.link_state()
+    }
+    pub const fn loopback_enabled(&self) -> bool {
+        self.loopback_enabled
+    }
+    /// Configuration is kernel-authorized, isolated software route only.
+    /// Never discard a live endpoint or its received data to disable it.
+    pub fn configure_loopback(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.loopback_enabled == enabled {
+            return Ok(());
+        }
+        if !enabled
+            && self
+                .slots
+                .iter()
+                .any(|s| s.entry.is_some_and(|e| e.loopback))
+        {
+            return Err(Error::NotReady);
+        }
+        self.loopback_enabled = enabled;
+        Ok(())
+    }
+
     pub fn count(&self) -> usize {
         self.slots.iter().filter(|s| s.entry.is_some()).count()
     }
@@ -312,6 +341,9 @@ impl<D: NetworkDevice> Service<D> {
         port: NonZeroU16,
     ) -> Result<(), Error> {
         let i = self.index(owner, h)?;
+        if !self.loopback_enabled {
+            return Err(Error::AccessDenied);
+        }
         let mut e = self.slots[i].entry.unwrap();
         if e.status == Status::Connected && e.loopback && e.peer == Some(port) {
             return if e.loop_reset {
@@ -366,6 +398,9 @@ impl<D: NetworkDevice> Service<D> {
         port: NonZeroU16,
     ) -> Result<(), Error> {
         let i = self.index(owner, h)?;
+        if !self.loopback_enabled {
+            return Err(Error::AccessDenied);
+        }
         let e = self.slots[i].entry.as_mut().unwrap();
         if e.kind != Kind::Stream || e.status != Status::Bound || e.local == Some(port) {
             return Err(Error::State);
@@ -1019,6 +1054,53 @@ mod tests {
         let result = (dev.tx, dev.tx_len);
         s.interface = NetworkInterface::new(dev);
         result
+    }
+    #[test]
+    fn local_config_refuses_busy_and_restores_only_software_route() {
+        let mut s = service();
+        assert_eq!(s.local_ip(), ip(1));
+        assert_eq!(s.peer_ip(), ip(2));
+        assert_eq!(s.link_state(), LinkState::Up);
+        assert!(s.loopback_enabled());
+        let h = s.create(1, Kind::Datagram).unwrap();
+        s.bind(1, h, port(1000)).unwrap();
+        s.connect_loopback(1, h, port(1000)).unwrap();
+        assert_eq!(s.send(1, h, b"keep", 2), Ok(4));
+        assert_eq!(s.configure_loopback(false), Err(Error::NotReady));
+        assert!(s.loopback_enabled());
+        let mut data = [0; 4];
+        assert_eq!(s.peek(1, h, &mut data, 2), Ok(4));
+        assert_eq!(&data, b"keep");
+        s.consume(1, h, 4).unwrap();
+        s.close(1, h, 2).unwrap();
+        assert_eq!(s.configure_loopback(false), Ok(()));
+        assert!(!s.loopback_enabled());
+        let h = s.create(1, Kind::Datagram).unwrap();
+        s.bind(1, h, port(1000)).unwrap();
+        assert_eq!(
+            s.connect_loopback(1, h, port(1000)),
+            Err(Error::AccessDenied)
+        );
+        let stream = s.create(1, Kind::Stream).unwrap();
+        s.bind(1, stream, port(1001)).unwrap();
+        assert_eq!(
+            s.listen_loopback(1, stream, port(1002)),
+            Err(Error::AccessDenied)
+        );
+        // Existing on-link UDP remains independently available.
+        assert_eq!(s.connect(1, h, ip(2), port(1000), 2), Ok(()));
+        assert_eq!(s.configure_loopback(true), Ok(()));
+        assert!(s.loopback_enabled());
+        assert_eq!(s.connect_loopback(1, h, port(1000)), Err(Error::State));
+        s.close(1, h, 2).unwrap();
+        s.close(1, stream, 2).unwrap();
+        let h = s.create(1, Kind::Datagram).unwrap();
+        s.bind(1, h, port(1000)).unwrap();
+        s.connect_loopback(1, h, port(1000)).unwrap();
+        assert_eq!(s.send(1, h, b"back", 2), Ok(4));
+        assert_eq!(s.peek(1, h, &mut data, 2), Ok(4));
+        assert_eq!(&data, b"back");
+        s.cleanup(1, 2);
     }
     #[test]
     fn loopback_self_datagram_bounds_short_buffer_and_no_device() {

@@ -62,12 +62,34 @@ address spaces последовательны (нет simultaneous scheduler): k
 или читать из A запрещено. Kernel проверяет count до guard fallback и
 возврат всех page frames; не заявляется independent scheduler.
 
-Actual hosted KVM должен подтвердить все перечисленные CPL3 markers,
-независимый host quiet gate без исходящих кадров и EOF до разрешения,
-прежние socket/TCP/UDP/ICMP/ARP/raw/DHCP/DNS/boot и три read-only diagnostic.
-Только один дополнительный *входящий* gate frame служит синхронизацией
-проверки. Физических испытаний нет, hardware DMA 15/17. До actual KVM
-прогресс остаётся 7/11.
+Фактический [QEMU/KVM №52866119113 / job 163659686078](https://github.com/cyrox007/PhoenixOS/actions/runs/52866119113/job/163659686078)
+на exact code HEAD 0a153eafe7ec0edb6641af17b0a30e67f9b93d26, tree
+d5aafec310b51393b79106572346c233527bced8 подтвердил реальные CPL3 markers:
+`loopback userspace self UDP: OK`, `loopback userspace self stream: OK`,
+`loopback userspace cross owner send: OK`, `loopback sender exit cleanup: OK`,
+`loopback userspace cross owner receive: OK`,
+`loopback CPL3 owner delivery cleanup: OK`.
+Независимый host `loopback host quiet: OK tx=0 gate=1`, прежний socket
+final quiet gate и loopback final quiet gate пройдены.
+`virtio net shutdown: OK pages=8 tx=44 rx=59 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 dhcp=1 dns=1 invalid_rx=16 wrong_port=1`.
+Один дополнительный *входящий* gate frame служит синхронизацией, локальные
+loopback операции не создают исходящих Ethernet кадров. Raw10/TCP13/
+socket9/DHCP9/DNS11, NVMe/PhoenixFS generation5 commands107/возврат 6
+DMA pages, GPU/USB/user mode и три read-only diagnostic режима прошли.
+[IOMMU №52866119162](https://github.com/cyrox007/PhoenixOS/actions/runs/52866119162),
+[IVRS №52866119211](https://github.com/cyrox007/PhoenixOS/actions/runs/52866119211)
+успешны; локально Rust 604/604 (76 network, 5 loopback), 16 host fixture
+tests, full UEFI 5 308 416 B SHA256
+a68149947e4fe9108a6aaf3aec5349aaf72fc02be38364e6881c1b0920e3e2b4,
+embedded UEFI kernel SHA256
+17c0cac1707119a7fb1cd42d79ffa64c4ba3a13fa59bfec9227fb0aee3e53540,
+постоянный kernel_main stack exact #371 60 184 B (0xe000+0xb18);
+guard 256 KiB и NVMe неизменны. Все прежние 8 образов byte-exact.
+
+Минимальный software-only socket loopback критерий принят: **8/11 в
+stacked-кандидате #372**, не слито; нет raw/IP packet loopback adapter,
+POSIX, самостоятельного сетевого сервиса или физической сети.
+Physical DMA 15/17 неизменны.
 
 Stacked base feat/dns-a-0-4, временные additive pull_request triggers;
 после слияния предков retarget на develop, убрать временные условия и

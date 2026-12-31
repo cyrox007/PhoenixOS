@@ -6,7 +6,7 @@
 
 ## Текущий этап
 
-**0.3 «Устройства и драйверы» — основные программные критерии 43/43, аудит 6/6 испытан на QEMU.** Следующая очередь разработки — **0.4 «Базовая сеть» (7/11 в проверенной stacked-ветке #371; bounded DHCPv4 и DNS, не слито)**. Проведена только пассивная физическая диагностика ASUS; полная аппаратная приёмка DMA — 15/17.
+**0.3 «Устройства и драйверы» — основные программные критерии 43/43, аудит 6/6 испытан на QEMU.** Следующая очередь разработки — **0.4 «Базовая сеть» (8/11 в проверенной stacked-ветке #372; software-only socket loopback, не слито)**. Проведена только пассивная физическая диагностика ASUS; полная аппаратная приёмка DMA — 15/17.
 
 Завершено перед текущей очередью:
 
@@ -252,7 +252,7 @@
 
 ## Следующая очередь — 0.4 «Базовая сеть»
 
-Сетевые критерии **начаты**, программная и виртуальная приёмка **7/11 в stacked-ветке #371** ([CI №52863665955](https://github.com/cyrox007/PhoenixOS/actions/runs/52863665955)). До слияния #364–#371 в develop этот прирост не считается слитым:
+Сетевые критерии **начаты**, программная и виртуальная приёмка **8/11 в stacked-ветке #372** ([CI №52866119113](https://github.com/cyrox007/PhoenixOS/actions/runs/52866119113)). До слияния #364–#372 в develop этот прирост не считается слитым:
 
 - [x] общий интерфейс сетевого адаптера — независимый `phoenix-network`, неблокирующие операции передачи и приёма, контроль размеров кадров и буферов, модульные проверки; подробности: `docs/network-interface.md`;
 - [x] драйвер VirtIO-net для QEMU — десять действительных двусторонних кадров через штатный `NetworkInterface` и изолированную пару сокетов; подтверждены короткий RX-буфер, оборачивание кольца, завершение TX, сброс и возврат 8 страниц DMA. [CI №52841506311](https://github.com/cyrox007/PhoenixOS/actions/runs/52841506311), также проверены IOMMU №52841506150 и IVRS №52841506144; физических испытаний не было;
@@ -262,7 +262,7 @@
 - [x] UDP и TCP — базовый локальный виртуальный профиль, UDP codec/endpoint (#367), TCP один endpoint, stop-and-wait 512 B, MSS, handshake/data/sequence/ACK/FIN/RST/bounded retransmit (#368). Реальный KVM подтвердил 13 TCP этапов, 11TX/12RX TCP, прежние raw/ARP/ICMP/UDP, 27TX/31RX всего и возврат 8 DMA страниц [CI №52852339062](https://github.com/cyrox007/PhoenixOS/actions/runs/52852339062), IOMMU/IVRS успешны. Без универсального стека/socket ABI/congestion/reassembly/физической сети; [UDP](docs/udp.md), [TCP](docs/tcp.md);
 - [x] системный интерфейс сокетов — ограниченный native ABI локальной виртуальной сети (#369): capability/owner/generation, bounded 4 slots/2 owner/512 B, проверяемые user buffers, UDP и TCP create/bind/connect/listen/one-shot accept/send/recv/close, nonblocking и exit cleanup. [CI/KVM №52858315783](https://github.com/cyrox007/PhoenixOS/actions/runs/52858315783) подтвердил два реальных CPL3 процесса, 9 host stages, quiet gate и безопасный reset, весь прежний boot и 3 пассивных диагностики; 37TX/38RX и возврат 8 DMA pages. Не POSIX и не универсальный фоновый сервис; [контракт](docs/socket-abi.md);
 - [x] DHCPv4 и DNS — минимальный локальный виртуальный профиль: bounded DHCPv4 bootstrap DORA (#370) и один DNS A/IN lookup (#371) через штатные ARP/UDP. [CI/KVM №52863665955](https://github.com/cyrox007/PhoenixOS/actions/runs/52863665955/job/163651296588) подтвердил 9 DHCP stages/11 DNS stages, строгие transaction/source/question/owner/options/compression, отказ invalid answers, lease expiry/timeout/NXDOMAIN/late reply, два compressed A с TTL, 44TX/58RX всего и безопасный возврат 8 DMA pages; прежние CPL3/NVMe/GPU/USB/user/diagnostics сохранены. Без настройки интерфейсов/renewal/DNS cache/внешней сети/физических испытаний. [DHCP](docs/dhcpv4.md), [DNS](docs/dns.md);
-- [ ] обратный интерфейс;
+- [x] обратный интерфейс — минимальный software-only route 127.0.0.1 в native socket ABI (#372), UDP self/reciprocal ports и local stream one-shot accept, capability/owner/generation, bounded 512 B, backpressure/short read/partial/cleanup/reset. [CI/KVM №52866119113](https://github.com/cyrox007/PhoenixOS/actions/runs/52866119113/job/163659686078): три дополнительных настоящих последовательных CPL3 context, self UDP/stream и actual cross-owner send/receive (pre-provisioned counterpart), независимый quiet gate zero TX, 44TX/59RX total (дополнительный RX gate), возврат 8 DMA pages и прежний полный boot. Не raw/IP loopback adapter/POSIX/IPv6/scheduler, физических испытаний не было. [Контракт](docs/loopback.md);
 - [ ] консольная настройка сети;
 - [ ] сетевые проверки в QEMU.
 

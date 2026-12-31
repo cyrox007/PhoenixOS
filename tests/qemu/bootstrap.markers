@@ -11,7 +11,11 @@ virtio net RX: OK seq=9 bytes=64 buffer_retry=1
 virtio arp request ready: OK
 virtio arp resolved: OK cached=1 bytes=60
 virtio arp reply queued: OK bytes=60
-virtio net shutdown: OK pages=8 tx=12 rx=12 wrap=1 arp=2
+virtio icmp request ready: OK id=1234 seq=1 bytes=13
+virtio icmp reply received: OK id=1234 seq=1 bytes=13
+virtio icmp invalid dropped: OK checksum=1
+virtio icmp reply queued: OK id=4321 seq=2 bytes=10
+virtio net shutdown: OK pages=8 tx=14 rx=15 wrap=1 arp=2 icmp=2 invalid_rx=1
 reference edu driver: OK
 reference edu irq dma: OK
 graphics profile discovery: OK profile=virtio-gpu vendor=1af4 id=1050

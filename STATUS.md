@@ -1,5 +1,11 @@
 # Состояние PhoenixOS
 
+## IPv4 и ICMPv4: четвёртый критерий 0.4 подтверждён в QEMU
+
+В stacked-ветке PR #366 от точного HEAD `ff4070e9` PR #365 добавлены `no_std` IPv4 без опций/фрагментации, Internet checksum, Echo Request/Reply, неблокирующая передача через существующий ARP и NetworkInterface. Маршрутизация, IP forwarding, транспортные протоколы, физическая сеть, диагностический и DMA-образы не изменены.
+
+Локальная сборка `nightly-2026-11-10` и 561 модульная проверка успешны. В [CI/KVM №52846861664](https://github.com/cyrox007/PhoenixOS/actions/runs/52846861664) на `bacf3b53` подтверждены прежние десять сырых кадров и ARP, `ICMP host request/reply: OK odd_data=13 frames=60 checksum=1`, `virtio icmp invalid dropped: OK checksum=1`, `ICMP host verified guest reply: OK even_data=10 frames=60 checksum=1`, `virtio net shutdown: OK pages=8 tx=14 rx=15 wrap=1 arp=2 icmp=2 invalid_rx=1`, обычная загрузка и три диагностики `authorized=false`. [IOMMU №52846861646](https://github.com/cyrox007/PhoenixOS/actions/runs/52846861646) и [IVRS №52846861649](https://github.com/cyrox007/PhoenixOS/actions/runs/52846861649) успешны. **Программная и виртуальная приёмка 0.4 — 4/11 в этой stacked-ветке**, слияние в develop ещё не выполнено. Аппаратный DMA **15/17**, физический запуск запрещён. См. [контракт](docs/ipv4-icmpv4.md).
+
 ## Ethernet II и ARP: третий критерий 0.4 подтверждён в QEMU
 
 В stacked-ветке PR #365 от точного HEAD `0b1bacaa` PR #364 добавлены `no_std` Ethernet II и ARP Ethernet/IPv4: формат, ограниченные буферы и кэш, проверка согласованности адресов, срок/повторы, запрет подмены живой записи незапрошенным ответом; ARP не аутентифицирует соседа. IP-стек, физическая сеть, диагностический и DMA-образы не изменены.

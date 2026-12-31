@@ -8,6 +8,8 @@
 
 pub mod arp;
 pub mod ethernet;
+pub mod icmpv4;
+pub mod ipv4;
 pub mod virtio_net;
 
 /// Длина заголовка Ethernet II без меток VLAN и контрольной суммы.

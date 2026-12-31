@@ -140,6 +140,41 @@ class ModernProfileTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 QEMU.expect_guest_arp_reply(host)
 
+    def test_host_icmp_exact_checksum_and_negative_frame(self):
+        self.assertEqual(QEMU.internet_checksum(bytes.fromhex("0001f203f4f5f6f7")), 0x220d)
+        self.assertEqual(QEMU.internet_checksum(b"\x01"), 0xfeff)
+        guest_mac = bytes.fromhex("525400123456")
+        host_mac = bytes.fromhex("020000000002")
+        guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+        request = QEMU.icmp_frame(guest_mac, host_mac, guest_ip, host_ip, 0x2301, 8, 0x1234, 1, b"phoenix-icmp!")
+        self.assertEqual(len(request), 60)
+        self.assertEqual(request[14:24], bytes.fromhex("45000029230140004001"))
+        self.assertEqual(QEMU.internet_checksum(request[14:34]), 0)
+        self.assertEqual(QEMU.internet_checksum(request[34:55]), 0)
+        self.assertEqual(request[55:], bytes(5))
+        host, guest = socket.socketpair()
+        with host, guest:
+            host.settimeout(1)
+            guest.settimeout(1)
+            QEMU.send_net_frame(guest, request)
+            QEMU.exchange_icmp_request(host)
+            QEMU.expect_net_frame(guest, QEMU.icmp_frame(host_mac, guest_mac, host_ip, guest_ip, 0x4301, 0, 0x1234, 1, b"phoenix-icmp!"), "fixture reply")
+            QEMU.send_icmp_request_to_guest(host, corrupt=True)
+            self.assertEqual(QEMU.read_exact(guest, 4), struct.pack("!I", 60))
+            invalid = QEMU.read_exact(guest, 60)
+            self.assertNotEqual(QEMU.internet_checksum(invalid[34:52]), 0)
+            self.assertEqual(invalid[38:42], bytes.fromhex("dead0003"))
+            QEMU.send_icmp_request_to_guest(host)
+            QEMU.expect_net_frame(guest, QEMU.icmp_frame(host_mac, guest_mac, host_ip, guest_ip, 0x4303, 8, 0x4321, 2, b"host-echo\x00"), "fixture request")
+            QEMU.send_net_frame(guest, QEMU.icmp_frame(guest_mac, host_mac, guest_ip, host_ip, 0x2302, 0, 0x4321, 2, b"host-echo\x00"))
+            QEMU.expect_guest_icmp_reply(host)
+            QEMU.send_net_frame(guest, QEMU.icmp_frame(guest_mac, host_mac, guest_ip, host_ip, 0x2302, 0, 0xdead, 3, b"host-echo\x00"))
+            with self.assertRaises(RuntimeError):
+                QEMU.expect_guest_icmp_reply(host)
+            QEMU.send_net_frame(guest, request)
+            with self.assertRaises(RuntimeError):
+                QEMU.expect_guest_icmp_reply(host)
+
     def test_pflash_required_for_both_firmware_regions(self):
         missing = list(self.arguments)
         index = next(

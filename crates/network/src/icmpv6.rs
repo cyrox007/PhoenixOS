@@ -1,6 +1,6 @@
 //! ICMPv6 Echo Request/Reply on a fixed unicast peer. No error messages,
 //! routing, multicast echo, automatic service or heap.
-use crate::{ipv4, ipv6};
+use crate::ipv6;
 use ipv6::Address;
 
 pub const NEXT_HEADER: u8 = 58;
@@ -34,14 +34,7 @@ pub struct Echo<'a> {
 /// The even-sized IPv6 pseudoheader and message share the same Internet
 /// checksum fold as IPv4, including an odd final message byte.
 pub(crate) fn checksum(source: [u8; 16], destination: [u8; 16], bytes: &[u8]) -> u16 {
-    debug_assert!(bytes.len() <= ipv6::MAX_PAYLOAD_LEN);
-    let mut pseudo = [0; 40];
-    pseudo[..16].copy_from_slice(&source);
-    pseudo[16..32].copy_from_slice(&destination);
-    pseudo[32..36].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
-    pseudo[39] = NEXT_HEADER;
-    let sum = u32::from(!ipv4::checksum(&pseudo)) + u32::from(!ipv4::checksum(bytes));
-    !(((sum & 0xffff) + (sum >> 16)) as u16)
+    ipv6::transport_checksum(source, destination, NEXT_HEADER, bytes)
 }
 impl<'a> Echo<'a> {
     pub fn parse(source: Address, destination: Address, bytes: &'a [u8]) -> Result<Self, Error> {

@@ -218,6 +218,36 @@ pub(crate) fn write_wire(
         out,
     )
 }
+/// Common IPv6 upper-layer checksum (40-byte even pseudoheader). Used by
+/// ICMPv6 and the private DHCPv6 UDP path, not an exposed socket interface.
+pub(crate) fn transport_checksum(
+    source: [u8; 16],
+    destination: [u8; 16],
+    protocol: u8,
+    bytes: &[u8],
+) -> u16 {
+    debug_assert!(bytes.len() <= MAX_PAYLOAD_LEN);
+    let mut pseudo = [0; 40];
+    pseudo[..16].copy_from_slice(&source);
+    pseudo[16..32].copy_from_slice(&destination);
+    pseudo[32..36].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+    pseudo[39] = protocol;
+    let sum = u32::from(!crate::ipv4::checksum(&pseudo)) + u32::from(!crate::ipv4::checksum(bytes));
+    !(((sum & 0xffff) + (sum >> 16)) as u16)
+}
+pub(crate) const DHCPV6_SERVERS: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2];
+/// Only DHCPv6 client multicast UDP 546→547 from link-local, never general
+/// multicast or an IPv6 UDP socket. The caller validates the datagram.
+pub(crate) fn write_dhcpv6(
+    source: Address,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    if !is_link_local(source) || payload.get(..4) != Some(&[2, 34, 2, 35]) {
+        return Err(Error::InvalidAddress);
+    }
+    write_raw(source.octets(), DHCPV6_SERVERS, 0, 0, 17, 1, payload, out)
+}
 pub(crate) const ALL_NODES: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 pub(crate) const ALL_ROUTERS: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
 pub(crate) fn write_dad(

@@ -8,6 +8,7 @@
 
 pub mod arp;
 pub mod dhcpv4;
+pub mod dhcpv6;
 pub mod dns;
 pub mod ethernet;
 pub mod icmpv4;

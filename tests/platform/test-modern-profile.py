@@ -361,6 +361,41 @@ class ModernProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
                 QEMU.exchange_dns_stage(a,10)
 
+    def test_host_dhcpv6_candidate_transcript(self):
+        tx,rx=QEMU.dhcpv6_frames()
+        self.assertEqual(len(tx),4);self.assertEqual(len(rx),20)
+        self.assertEqual(tx[0][:14],bytes.fromhex("33330001000252540012345686dd"))
+        self.assertEqual(tx[0][22:38],QEMU.SLAAC_LINK)
+        self.assertEqual(tx[0][38:54],QEMU.DHCPV6_SERVERS)
+        self.assertEqual(tx[0][54:58],struct.pack("!HH",546,547))
+        self.assertEqual(rx[11][54:58],struct.pack("!HH",547,546))
+        self.assertEqual(tx[0][62:66],bytes([1,1,2,3]))
+        self.assertEqual(tx[12][62:66],bytes([3,4,5,6]))
+        self.assertEqual(tx[16][62:66],bytes([1,7,8,9]))
+        self.assertEqual(tx[18][62:66],bytes([3,10,11,12]))
+        self.assertEqual(tx[12][-8:],bytes(8)) # IAADDR hint lifetimes zero
+        for f in (*tx.values(),rx[11],rx[15],rx[17],rx[18]):
+            self.assertNotEqual(f[60:62],bytes(2))
+            self.assertEqual(QEMU.internet_checksum(f[22:54]+struct.pack("!I3xB",len(f)-54,17)+f[54:]),0)
+        self.assertEqual(rx[1][60:62],bytes(2))
+        self.assertNotEqual(QEMU.internet_checksum(rx[2][22:54]+struct.pack("!I3xB",len(rx[2])-54,17)+rx[2][54:]),0)
+        a,b=socket.socketpair()
+        with a,b:
+            a.settimeout(5);b.settimeout(5)
+            for stage in range(len(QEMU.DHCPV6_MARKERS)):
+                if stage in tx:QEMU.send_net_frame(b,tx[stage])
+                QEMU.exchange_dhcpv6_stage(a,stage)
+                QEMU.expect_net_frame(b,rx[stage],"DHCPv6 fixture")
+            QEMU.send_net_frame(b,tx[0])
+            with self.assertRaisesRegex(RuntimeError,"неожиданный TX prefix="):
+                QEMU.exchange_dhcpv6_stage(a,19)
+            QEMU.expect_net_frame(a,tx[0],"discard intentional unexpected TX")
+        a,b=socket.socketpair()
+        with a:
+            b.close()
+            with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
+                QEMU.exchange_dhcpv6_stage(a,19)
+
     def test_host_slaac_lifecycle_transcript(self):
         tx,rx=QEMU.slaac_frames()
         self.assertEqual(len(tx),7)

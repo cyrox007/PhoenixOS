@@ -3559,10 +3559,12 @@ fn ipv6_virtual_probe(
     serial::line(out, "INFO", format_args!("ipv6 host request answered: OK"));
     let len = wait_frame(&mut interface, input);
     assert_eq!(len, 60);
-    assert_eq!(
-        &input[..14],
-        &[0x52, 0x54, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5]
-    );
+    // Type-check the complete Ethernet header; the synthetic destination MAC
+    // contains a zero octet between 54 and 12.
+    const QUIET_GATE_HEADER: [u8; 14] = [
+        0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5,
+    ];
+    assert_eq!(&input[..14], &QUIET_GATE_HEADER);
     assert_eq!(&input[14..22], b"ipv6-end");
     assert!(input[22..60].iter().all(|b| *b == 0));
     serial::line(out, "INFO", format_args!("ipv6 final quiet gate: OK"));

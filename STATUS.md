@@ -22,6 +22,10 @@ multicast NS и solicited NA в обоих направлениях, Echo odd/ev
 resolver; не RA/DAD/SLAAC/DHCPv6, не полный NUD/MLD, не физическая сеть.
 Виртуальная 0.4 — 10/11, физический Ethernet открыт, DMA15/17.
 
+Следующий ограниченный срез [SLAAC](docs/slaac.md) создан в отдельном
+кандидате от #376, но полный hosted KVM ещё требуется; до него
+критерий не засчитывается.
+
 ## Сводная изолированная сетевая приёмка 0.4 в QEMU
 
 Единая виртуальная регрессия 0.4 подтверждена на точном финальном #373 `627903a88b7b93127f155083b9343f292470a004`: [CI/KVM №52868916284](https://github.com/cyrox007/PhoenixOS/actions/runs/52868916284/job/163669091234), IOMMU №52868916336, IVRS №52868916280. Закрытая UNIX socketpair, 10 raw frames и вся накопленная цепочка ARP/ICMP/UDP/TCP/CPL3/loopback/консоль/DHCP/DNS, 44TX/60RX, 8 DMA pages возвращены; весь прежний boot и 3 пассивных диагностики успешны. **10/11 только в составной ветке приёмки**, без изменения кода; develop не слит, physical Ethernet не принят, DMA ASUS 15/17. [Матрица и ограничения](docs/network-qemu-acceptance.md).

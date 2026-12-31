@@ -111,7 +111,23 @@ icmpv6 guest echo sent: OK
 icmpv6 checksum rejected: OK
 icmpv6 exact echo received: OK
 icmpv6 ndp final quiet gate: OK
-virtio net shutdown: OK pages=8 tx=50 rx=84 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 ndp=2 icmpv6=2 invalid_rx=31 wrong_port=1
+slaac link DAD sent: OK
+slaac link conflict rejected and DAD retried: OK
+slaac link ready and RS sent: OK
+slaac wrong router rejected: OK
+slaac hop rejected: OK
+slaac checksum rejected: OK
+slaac option rejected: OK
+slaac prefix rejected: OK
+slaac lifetime rejected: OK
+slaac RA accepted and global DAD sent: OK
+slaac global conflict rejected and reset: OK
+slaac retry link ready and RS sent: OK
+slaac retry RA accepted and global DAD sent: OK
+slaac foreign conflict rejected: OK
+slaac preferred deprecated expired lifecycle: OK
+slaac final quiet gate: OK
+virtio net shutdown: OK pages=8 tx=57 rx=99 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 ndp=2 icmpv6=2 slaac=1 dad_conflicts=2 invalid_rx=38 wrong_port=1
 reference edu driver: OK
 reference edu irq dma: OK
 graphics profile discovery: OK profile=virtio-gpu vendor=1af4 id=1050

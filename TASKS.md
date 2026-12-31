@@ -286,6 +286,11 @@
   полный boot и 3 read-only диагностики. [Контракт](docs/icmpv6-ndp.md).
   RA/DAD/SLAAC и другие задачи отдельно. Develop не слит.
 
+- [ ] SLAAC: ограниченный жизненный цикл link-local DAD/RS/pinned RA
+  с одним /64 PIO/global DAD и finite lifetimes; [контракт](docs/slaac.md).
+  Полная hosted KVM-приёмка ещё требуется. Не DHCPv6/MLD, не реальные
+  interface/route/DNS изменения и не полноценный SLAAC.
+
 Эта очередь не закрывает физический Ethernet этапа 0.4 и физический DMA.
 
 ## Правило выполнения

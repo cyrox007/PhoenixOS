@@ -103,10 +103,18 @@ fn validate_header(next: u8, hop: u8, flow: u32, payload_len: usize) -> Result<(
         _ => Err(Error::UnsupportedNextHeader),
     }
 }
-pub(crate) fn parse_wire(
-    bytes: &[u8],
-    solicited_target: Option<Address>,
-) -> Result<(WireHeader, &[u8]), Error> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RawHeader {
+    source: [u8; 16],
+    destination: [u8; 16],
+    traffic_class: u8,
+    flow_label: u32,
+    next_header: u8,
+    hop_limit: u8,
+}
+/// Shared private wire structure; each protocol must impose its own address
+/// policy before returning a packet. No public raw header interface.
+fn parse_raw(bytes: &[u8]) -> Result<(RawHeader, &[u8]), Error> {
     if bytes.len() < HEADER_LEN {
         return Err(Error::Truncated);
     }
@@ -123,26 +131,67 @@ pub(crate) fn parse_wire(
     if bytes.len() != HEADER_LEN + length {
         return Err(Error::InvalidLength);
     }
-    let source = Address::new(bytes[8..24].try_into().unwrap())?;
-    let destination: [u8; 16] = bytes[24..40].try_into().unwrap();
-    if Address::new(destination).is_err()
-        && !(solicited_target.is_some_and(|target| solicited_node(target) == destination)
-            && bytes[6] == 58
-            && bytes[7] == 255)
-    {
-        return Err(Error::InvalidAddress);
-    }
     let prefix = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-    let h = WireHeader {
-        source,
-        destination,
+    let h = RawHeader {
+        source: bytes[8..24].try_into().unwrap(),
+        destination: bytes[24..40].try_into().unwrap(),
         traffic_class: ((prefix >> 20) & 0xff) as u8,
         flow_label: prefix & 0x000f_ffff,
         next_header: bytes[6],
         hop_limit: bytes[7],
     };
-    validate_header(h.next_header, h.hop_limit, h.flow_label, length)?;
     Ok((h, &bytes[HEADER_LEN..]))
+}
+pub(crate) fn parse_wire(
+    bytes: &[u8],
+    solicited_target: Option<Address>,
+) -> Result<(WireHeader, &[u8]), Error> {
+    let (h, payload) = parse_raw(bytes)?;
+    let source = Address::new(h.source)?;
+    if Address::new(h.destination).is_err()
+        && !(solicited_target.is_some_and(|target| solicited_node(target) == h.destination)
+            && h.next_header == 58
+            && h.hop_limit == 255)
+    {
+        return Err(Error::InvalidAddress);
+    }
+    validate_header(h.next_header, h.hop_limit, h.flow_label, payload.len())?;
+    Ok((
+        WireHeader {
+            source,
+            destination: h.destination,
+            traffic_class: h.traffic_class,
+            flow_label: h.flow_label,
+            next_header: h.next_header,
+            hop_limit: h.hop_limit,
+        },
+        payload,
+    ))
+}
+fn write_raw(
+    source: [u8; 16],
+    destination: [u8; 16],
+    tc: u8,
+    flow: u32,
+    next: u8,
+    hop: u8,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    validate_header(next, hop, flow, payload.len())?;
+    let n = HEADER_LEN + payload.len();
+    if out.len() < n {
+        return Err(Error::BufferTooSmall { required: n });
+    }
+    let prefix = (6_u32 << 28) | (u32::from(tc) << 20) | flow;
+    out[..4].copy_from_slice(&prefix.to_be_bytes());
+    out[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    out[6] = next;
+    out[7] = hop;
+    out[8..24].copy_from_slice(&source);
+    out[24..40].copy_from_slice(&destination);
+    out[HEADER_LEN..n].copy_from_slice(payload);
+    Ok(n)
 }
 pub(crate) fn write_wire(
     source: Address,
@@ -152,25 +201,66 @@ pub(crate) fn write_wire(
     next: u8,
     hop: u8,
     payload: &[u8],
-    output: &mut [u8],
+    out: &mut [u8],
 ) -> Result<usize, Error> {
     validate_header(next, hop, flow, payload.len())?;
     if matches!(destination, WireDestination::SolicitedNode(_)) && (next != 58 || hop != 255) {
         return Err(Error::InvalidAddress);
     }
-    let length = HEADER_LEN + payload.len();
-    if output.len() < length {
-        return Err(Error::BufferTooSmall { required: length });
+    write_raw(
+        source.octets(),
+        destination.octets(),
+        tc,
+        flow,
+        next,
+        hop,
+        payload,
+        out,
+    )
+}
+pub(crate) const ALL_NODES: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+pub(crate) const ALL_ROUTERS: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+pub(crate) fn write_dad(
+    target: Address,
+    payload: &[u8; 24],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    if payload[0] != 135 || payload[8..24] != target.octets() {
+        return Err(Error::InvalidAddress);
     }
-    let prefix = (6_u32 << 28) | (u32::from(tc) << 20) | flow;
-    output[..4].copy_from_slice(&prefix.to_be_bytes());
-    output[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-    output[6] = next;
-    output[7] = hop;
-    output[8..24].copy_from_slice(&source.octets());
-    output[24..40].copy_from_slice(&destination.octets());
-    output[HEADER_LEN..length].copy_from_slice(payload);
-    Ok(length)
+    write_raw([0; 16], solicited_node(target), 0, 0, 58, 255, payload, out)
+}
+pub(crate) fn write_rs(
+    source: Address,
+    payload: &[u8; 16],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    if payload[0] != 133 || !is_link_local(source) {
+        return Err(Error::InvalidAddress);
+    }
+    write_raw(source.octets(), ALL_ROUTERS, 0, 0, 58, 255, payload, out)
+}
+pub(crate) fn is_link_local(addr: Address) -> bool {
+    addr.octets()[..8] == [0xfe, 0x80, 0, 0, 0, 0, 0, 0]
+}
+/// DAD accepts only an optionless NS from unspecified source at the target's
+/// solicited-node address, or a unicast-source NA at all-nodes. Message/body,
+/// Ethernet and checksum validation remain the SLAAC client's responsibility.
+pub(crate) fn parse_dad(
+    bytes: &[u8],
+    target: Address,
+) -> Result<([u8; 16], [u8; 16], &[u8]), Error> {
+    let (h, p) = parse_raw(bytes)?;
+    validate_header(h.next_header, h.hop_limit, h.flow_label, p.len())?;
+    if h.next_header != 58 || h.hop_limit != 255 {
+        return Err(Error::InvalidAddress);
+    }
+    match p.first().copied() {
+        Some(135) if h.source == [0; 16] && h.destination == solicited_node(target) => {}
+        Some(136) if Address::new(h.source).is_ok() && h.destination == ALL_NODES => {}
+        _ => return Err(Error::InvalidAddress),
+    }
+    Ok((h.source, h.destination, p))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

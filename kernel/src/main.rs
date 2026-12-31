@@ -971,7 +971,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     assert_eq!(tcp_passive.state(), tcp::State::Reset);
     serial::line(&mut out, "INFO", format_args!("virtio tcp peer reset: OK"));
 
-    let mut active_net = interface.into_device();
+    let mut active_net = socket_virtual_probe(
+        interface,
+        arp,
+        peer_ip,
+        peer_mac,
+        physical_memory_offset,
+        &mut frames,
+        &mut icmp_frame,
+        &mut out,
+        wait_icmp_frame,
+    );
     let mut completed = false;
     for _ in 0..120_000_000_u32 {
         if active_net
@@ -992,7 +1002,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         "INFO",
         format_args!(
-            "virtio net shutdown: OK pages={returned} tx=27 rx=31 wrap=1 arp=2 icmp=2 udp=2 tcp=2 invalid_rx=3 wrong_port=1"
+            "virtio net shutdown: OK pages={returned} tx=37 rx=38 wrap=1 arp=2 icmp=2 udp=2 tcp=2 sockets=3 invalid_rx=3 wrong_port=1"
         ),
     );
 
@@ -3112,6 +3122,217 @@ fn process_cr3_switch_self_test(
     if frames.free_frames() != free_before {
         panic!("CR3 self-test не вернул всю физическую память");
     }
+}
+
+/// Keep the large socket table and all temporary CPL3 mappings in their own
+/// stack frame. The subsequent NVMe/PhoenixFS acceptance already uses most
+/// of the guarded 256 KiB boot stack; keeping this frame in kernel_main
+/// would permanently consume another 8 KiB until boot completes.
+#[inline(never)]
+fn socket_virtual_probe(
+    mut interface: phoenix_network::NetworkInterface<virtio_net::ActiveNet>,
+    arp: phoenix_network::arp::Resolver<2>,
+    peer_ip: phoenix_network::arp::Ipv4Address,
+    peer_mac: phoenix_network::MacAddress,
+    physical_memory_offset: VirtAddr,
+    frames: &mut SystemFrameAllocator<SYSTEM_MEMORY_RANGE_CAPACITY>,
+    input: &mut [u8],
+    out: &mut serial::Com1,
+    wait_frame: fn(
+        &mut phoenix_network::NetworkInterface<virtio_net::ActiveNet>,
+        &mut [u8],
+    ) -> usize,
+) -> virtio_net::ActiveNet {
+    // Host releases gate only after the previous TCP reset no-output proof.
+    // No new traffic can obscure that earlier negative assertion.
+    let gate_len = wait_frame(&mut interface, input);
+    assert_eq!(gate_len, 60);
+    assert_eq!(
+        &input[..14],
+        &[
+            0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5
+        ]
+    );
+    assert_eq!(&input[14..25], b"socket-gate");
+    assert!(input[25..60].iter().all(|b| *b == 0));
+    let mut socket_service = match phoenix_network::socket::Service::new(
+        interface, arp, peer_ip, peer_mac, 1000, 0x2601,
+    ) {
+        Ok(service) => service,
+        Err(_) => panic!("socket service binding"),
+    };
+    socket_abi_self_test(&mut socket_service, physical_memory_offset, frames);
+    let active_net = match socket_service.into_device() {
+        Ok(device) => device,
+        Err(_) => panic!("socket service still owns descriptors"),
+    };
+    // Keep adapter live until host has independently proven that owner cleanup
+    // generated no extra bytes. A socket EOF at device reset is not a frame.
+    let mut interface = phoenix_network::NetworkInterface::new(active_net);
+    let gate_len = wait_frame(&mut interface, input);
+    assert_eq!(gate_len, 60);
+    assert_eq!(
+        &input[..14],
+        &[
+            0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5
+        ]
+    );
+    assert_eq!(&input[14..24], b"socket-end");
+    assert!(input[24..60].iter().all(|b| *b == 0));
+    serial::line(out, "INFO", format_args!("socket final quiet gate: OK"));
+    interface.into_device()
+}
+
+/// Реальный CPL3 probe на том же работающем VirtIO-net; до штатного reset,
+/// без запуска внешнего сетевого сервиса. Два независимых process contexts.
+fn socket_abi_self_test(
+    service: &mut arch::x86_64::syscall::KernelSocketService,
+    physical_memory_offset: VirtAddr,
+    frames: &mut SystemFrameAllocator<SYSTEM_MEMORY_RANGE_CAPACITY>,
+) {
+    use phoenix_capability::{Capability, ObjectId, ObjectKind, Rights};
+    use phoenix_process::{
+        AddressSpaceId, MemoryPermissions, ProcessCapabilitySet, ProcessId, RegionKind,
+        VirtualRegion,
+    };
+    use phoenix_syscall_abi::{
+        PackedCapabilityHandle, PackedSocketDescriptor, ProcessStartInfo, ProcessStartString,
+    };
+    const STACK: u64 = 0x4600_0000;
+    const STACK_LEN: u64 = 4 * phoenix_process::PAGE_SIZE;
+    const OWNER_A: ProcessId = ProcessId(701);
+    const OWNER_B: ProcessId = ProcessId(702);
+    const NOW_MS: u64 = 6; // QEMU boot probe: timer not installed; no user-controlled clock.
+    let before = frames.free_frames();
+    let foreign = service
+        .create(OWNER_B.0, phoenix_network::socket::Kind::Datagram)
+        .expect("reserved owner");
+    let foreign = PackedSocketDescriptor::new(foreign.slot, foreign.generation)
+        .unwrap()
+        .raw();
+
+    fn hex(v: u64) -> [u8; 16] {
+        let mut out = [0; 16];
+        for (i, b) in out.iter_mut().enumerate() {
+            let n = ((v >> (4 * (15 - i))) & 15) as u8;
+            *b = if n < 10 { b'0' + n } else { b'a' + n - 10 };
+        }
+        out
+    }
+    for (owner, mode, expected_remaining) in [
+        (OWNER_A, &b"--socket-probe"[..], 1),
+        (OWNER_B, &b"--socket-owner"[..], 0),
+    ] {
+        let mut space = unsafe {
+            process_space::ProcessAddressSpace::<{ process_space::PROCESS_REGION_CAPACITY }>::new(
+                AddressSpaceId(owner.0),
+                physical_memory_offset,
+                frames,
+            )
+        }
+        .expect("socket process space");
+        let loaded = elf_user_loader::load_elf(USERSPACE_SMOKE_ELF, &mut space, frames)
+            .expect("socket probe ELF");
+        space
+            .map_region(
+                VirtualRegion::new(
+                    STACK,
+                    STACK_LEN,
+                    MemoryPermissions::USER_READ_WRITE,
+                    RegionKind::Stack,
+                )
+                .unwrap(),
+                frames,
+            )
+            .unwrap();
+        let mut caps =
+            ProcessCapabilitySet::<{ arch::x86_64::syscall::PROCESS_CAPABILITY_CAPACITY }>::new(
+                owner,
+            );
+        let capability = caps
+            .insert(Capability {
+                object: ObjectId(arch::x86_64::syscall::SOCKET_CAPABILITY_OBJECT),
+                kind: ObjectKind::Device,
+                rights: Rights::READ.union(Rights::WRITE),
+            })
+            .unwrap();
+        let cap = hex(PackedCapabilityHandle::new(capability.slot, capability.generation).raw());
+        let foreign_hex = hex(foreign);
+        let args: &[&[u8]] = if owner == OWNER_A {
+            &[mode, &cap, &foreign_hex]
+        } else {
+            &[mode, &foreign_hex]
+        };
+        let vector = STACK + 0x100;
+        let info = ProcessStartInfo::new(args.len() as u64, vector, 0, 0).unwrap();
+        for (i, word) in info.words().iter().enumerate() {
+            space
+                .write_user_bytes(VirtAddr::new(STACK + i as u64 * 8), &word.to_le_bytes())
+                .unwrap();
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let addr = STACK + 0x200 + i as u64 * 32;
+            space.write_user_bytes(VirtAddr::new(addr), arg).unwrap();
+            let entry = ProcessStartString::new(addr, arg.len() as u64);
+            space
+                .write_user_bytes(
+                    VirtAddr::new(vector + i as u64 * 16),
+                    &entry.address.to_le_bytes(),
+                )
+                .unwrap();
+            space
+                .write_user_bytes(
+                    VirtAddr::new(vector + i as u64 * 16 + 8),
+                    &entry.length.to_le_bytes(),
+                )
+                .unwrap();
+        }
+        let mut endpoints = arch::x86_64::syscall::KernelEndpointRegistry::new();
+        let mut registry = arch::x86_64::syscall::KernelProcessCapabilityRegistry::new();
+        let result = x86_64::instructions::interrupts::without_interrupts(|| {
+            let process_guard = unsafe {
+                arch::x86_64::syscall::install_current_process_context(
+                    &mut space,
+                    &mut caps,
+                    &mut endpoints,
+                    &mut registry,
+                )
+            }
+            .unwrap();
+            let sockets_guard =
+                unsafe { arch::x86_64::syscall::install_current_socket_context(service, NOW_MS) }
+                    .unwrap();
+            let address_guard = unsafe { space.activate() };
+            let result = arch::x86_64::syscall::run_user_process_with_start_info(
+                loaded.entry_point,
+                STACK + STACK_LEN - 16,
+                STACK,
+            );
+            drop(address_guard);
+            // Before guard fallback, verify process_exit itself released only this owner's sockets.
+            assert_eq!(sockets_guard.remaining(), expected_remaining);
+            drop(sockets_guard);
+            drop(process_guard);
+            result
+        });
+        assert_eq!(
+            result,
+            Ok(arch::x86_64::syscall::USER_SELF_TEST_SUCCESS),
+            "socket CPL3 owner {}",
+            owner.0
+        );
+        space.destroy(frames).unwrap();
+        assert_eq!(frames.free_frames(), before);
+        if owner == OWNER_A {
+            serial::emergency(format_args!(
+                "[INFO] socket user process exit cleanup: OK\n"
+            ));
+        }
+    }
+    assert_eq!(service.count(), 0);
+    serial::emergency(format_args!(
+        "[INFO] socket CPL3 owner isolation cleanup: OK\n"
+    ));
 }
 
 fn user_mode_syscall_self_test(

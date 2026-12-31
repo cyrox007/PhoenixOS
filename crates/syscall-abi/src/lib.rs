@@ -14,10 +14,26 @@ pub const SYSCALL_FILE_POLL: u64 = 0x115;
 pub const SYSCALL_CONSOLE_WRITE: u64 = 0x120;
 pub const SYSCALL_INPUT_READ: u64 = 0x130;
 
+pub const SYSCALL_SOCKET_CREATE: u64 = 0x140;
+pub const SYSCALL_SOCKET_BIND: u64 = 0x141;
+pub const SYSCALL_SOCKET_CONNECT: u64 = 0x142;
+pub const SYSCALL_SOCKET_LISTEN: u64 = 0x143;
+pub const SYSCALL_SOCKET_ACCEPT: u64 = 0x144;
+pub const SYSCALL_SOCKET_SEND: u64 = 0x145;
+pub const SYSCALL_SOCKET_RECV: u64 = 0x146;
+pub const SYSCALL_SOCKET_CLOSE: u64 = 0x147;
+pub const SOCKET_DATAGRAM: u64 = 1;
+pub const SOCKET_STREAM: u64 = 2;
+pub const SOCKET_MAX_BUFFER: u64 = 512;
+pub const SOCKET_DESCRIPTOR_TAG: u32 = 1 << 31;
+
 pub const SYSCALL_STATUS_UNKNOWN_CALL: u32 = 1;
 pub const SYSCALL_STATUS_BAD_ARGUMENTS: u32 = 2;
 pub const SYSCALL_STATUS_OPERATION_NOT_READY: u32 = 3;
 pub const SYSCALL_STATUS_ACCESS_DENIED: u32 = 4;
+pub const SYSCALL_STATUS_RESOURCE_EXHAUSTED: u32 = 5;
+pub const SYSCALL_STATUS_CONNECTION_RESET: u32 = 6;
+pub const SYSCALL_STATUS_TRANSPORT_ERROR: u32 = 7;
 
 pub const FILE_OPEN_READ: u64 = 1 << 0;
 pub const FILE_OPEN_WRITE: u64 = 1 << 1;
@@ -274,6 +290,35 @@ impl PackedFileDescriptor {
     }
 }
 
+/// Типизированный native handle. Тег low-word исключает смешение с file handles.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackedSocketDescriptor {
+    pub slot: u32,
+    pub generation: u32,
+}
+impl PackedSocketDescriptor {
+    pub const fn new(slot: u32, generation: u32) -> Option<Self> {
+        if slot & SOCKET_DESCRIPTOR_TAG != 0 || generation == 0 {
+            None
+        } else {
+            Some(Self { slot, generation })
+        }
+    }
+    pub const fn raw(self) -> u64 {
+        (self.generation as u64) << 32 | (self.slot | SOCKET_DESCRIPTOR_TAG) as u64
+    }
+    pub const fn from_raw(raw: u64) -> Option<Self> {
+        if raw as u32 & SOCKET_DESCRIPTOR_TAG == 0 {
+            return None;
+        }
+        Self::new(raw as u32 & !SOCKET_DESCRIPTOR_TAG, (raw >> 32) as u32)
+    }
+}
+/// IPv4 в network byte order как значение регистра, порт отдельным u16.
+pub const fn socket_ipv4(octets: [u8; 4]) -> u64 {
+    u32::from_be_bytes(octets) as u64
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileOpenArguments {
     pub path_address: u64,
@@ -539,6 +584,34 @@ impl SyscallRequest {
         Self::new(SYSCALL_INPUT_READ, arguments.registers())
     }
 
+    pub const fn socket_create(capability: PackedCapabilityHandle, kind: u64) -> Self {
+        Self::new(SYSCALL_SOCKET_CREATE, [capability.raw(), kind, 0, 0, 0, 0])
+    }
+    pub const fn socket_bind(handle: PackedSocketDescriptor, port: u16) -> Self {
+        Self::new(SYSCALL_SOCKET_BIND, [handle.raw(), port as u64, 0, 0, 0, 0])
+    }
+    pub const fn socket_peer(
+        number: u64,
+        handle: PackedSocketDescriptor,
+        ip: [u8; 4],
+        port: u16,
+    ) -> Self {
+        Self::new(
+            number,
+            [handle.raw(), socket_ipv4(ip), port as u64, 0, 0, 0],
+        )
+    }
+    pub const fn socket_io(
+        number: u64,
+        handle: PackedSocketDescriptor,
+        address: u64,
+        length: u64,
+    ) -> Self {
+        Self::new(number, [handle.raw(), address, length, 0, 0, 0])
+    }
+    pub const fn socket_handle(number: u64, handle: PackedSocketDescriptor) -> Self {
+        Self::new(number, [handle.raw(), 0, 0, 0, 0, 0])
+    }
     pub const fn argument(&self, index: usize) -> Option<u64> {
         if index < SYSCALL_ARGUMENT_COUNT {
             Some(self.arguments[index])
@@ -608,6 +681,38 @@ impl SyscallStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_socket_handle_namespace_and_register_contract() {
+        let h = PackedSocketDescriptor::new(1, 2).unwrap();
+        assert_eq!(h.raw(), 0x0000_0002_8000_0001);
+        assert_eq!(PackedSocketDescriptor::from_raw(h.raw()), Some(h));
+        assert_eq!(
+            PackedSocketDescriptor::from_raw(PackedFileDescriptor::new(1, 2).raw()),
+            None
+        );
+        assert_eq!(PackedSocketDescriptor::new(1, 0), None);
+        assert_eq!(
+            SyscallRequest::socket_peer(SYSCALL_SOCKET_CONNECT, h, [192, 0, 2, 2], 9301).arguments,
+            [h.raw(), 0xc0000202, 9301, 0, 0, 0]
+        );
+        assert_eq!(
+            SyscallRequest::socket_io(SYSCALL_SOCKET_RECV, h, 0x1000, 512).arguments,
+            [h.raw(), 0x1000, 512, 0, 0, 0]
+        );
+        assert_eq!(
+            SyscallRequest::socket_create(PackedCapabilityHandle::new(1, 1), SOCKET_STREAM).number,
+            SYSCALL_SOCKET_CREATE
+        );
+        assert_eq!(
+            (
+                SYSCALL_STATUS_RESOURCE_EXHAUSTED,
+                SYSCALL_STATUS_CONNECTION_RESET,
+                SYSCALL_STATUS_TRANSPORT_ERROR
+            ),
+            (5, 6, 7)
+        );
+    }
 
     #[test]
     fn request_keeps_six_arguments_in_abi_order() {

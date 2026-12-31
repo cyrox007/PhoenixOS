@@ -28,7 +28,38 @@ extern "C" fn program_main(info: *const ProcessStartInfo) -> u64 {
     let Some(info) = (unsafe { info.as_ref() }) else {
         return FAILURE_START_INFO;
     };
-    if info.validate().is_err() || info.argument_count != 2 || info.environment_count != 1 {
+    if info.validate().is_err() {
+        return FAILURE_START_INFO;
+    }
+    if info.argument_count == 3
+        && info.environment_count == 0
+        && vector_entry_matches(info.argument_vector, 0, b"--socket-probe")
+    {
+        let Some(cap) = hex_arg(info.argument_vector, 1) else {
+            return 30;
+        };
+        let Some(foreign) = hex_arg(info.argument_vector, 2) else {
+            return 31;
+        };
+        return socket_probe(cap, foreign);
+    }
+    if info.argument_count == 2
+        && info.environment_count == 0
+        && vector_entry_matches(info.argument_vector, 0, b"--socket-owner")
+    {
+        let Some(raw) = hex_arg(info.argument_vector, 1) else {
+            return 32;
+        };
+        let Some(h) = phoenix_syscall_abi::PackedSocketDescriptor::from_raw(raw) else {
+            return 33;
+        };
+        return if phoenix_user_runtime::socket_close(h).is_ok() {
+            SUCCESS
+        } else {
+            34
+        };
+    }
+    if info.argument_count != 2 || info.environment_count != 1 {
         return FAILURE_START_INFO;
     }
 
@@ -61,6 +92,265 @@ fn vector_entry_matches(vector: u64, index: usize, expected: &[u8]) -> bool {
 
     let bytes = unsafe { core::slice::from_raw_parts(entry.address as *const u8, expected.len()) };
     bytes == expected
+}
+
+fn hex_arg(vector: u64, index: usize) -> Option<u64> {
+    let entry = unsafe { (vector as *const ProcessStartString).add(index).read() };
+    if entry.length != 16 || entry.address == 0 {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(entry.address as *const u8, 16) };
+    phoenix_syscall_abi::PackedCapabilityHandle::parse_hex(bytes).map(|handle| handle.raw())
+}
+
+fn socket_probe(cap: u64, foreign: u64) -> u64 {
+    use phoenix_syscall_abi::{
+        PackedCapabilityHandle, PackedSocketDescriptor, SOCKET_DATAGRAM, SOCKET_STREAM,
+        SYSCALL_STATUS_ACCESS_DENIED, SYSCALL_STATUS_BAD_ARGUMENTS,
+        SYSCALL_STATUS_OPERATION_NOT_READY,
+    };
+    use phoenix_user_runtime::{self as rt, SyscallError};
+    const PEER: [u8; 4] = [192, 0, 2, 2];
+    const AGAIN: u64 = SYSCALL_STATUS_OPERATION_NOT_READY as u64;
+    const BAD: u64 = SYSCALL_STATUS_BAD_ARGUMENTS as u64;
+    const DENIED: u64 = SYSCALL_STATUS_ACCESS_DENIED as u64;
+    let cap = PackedCapabilityHandle::from_raw(cap);
+    let status = |e: SyscallError| e.status();
+    macro_rules! need {
+        ($condition:expr,$code:expr) => {
+            if !$condition {
+                return $code;
+            }
+        };
+    }
+    macro_rules! some {
+        ($value:expr,$code:expr) => {
+            match $value {
+                Ok(value) => value,
+                Err(_) => return $code,
+            }
+        };
+    }
+    macro_rules! log {
+        ($msg:expr,$code:expr) => {
+            need!(rt::console_write($msg).is_ok(), $code);
+        };
+    }
+    need!(
+        rt::socket_create(
+            PackedCapabilityHandle::new(u32::MAX, u32::MAX),
+            SOCKET_DATAGRAM
+        )
+        .map_err(status)
+            == Err(DENIED),
+        40
+    );
+    let foreign = PackedSocketDescriptor::from_raw(foreign).unwrap();
+    need!(rt::socket_close(foreign).map_err(status) == Err(DENIED), 41);
+    let quota_a = some!(rt::socket_create(cap, SOCKET_DATAGRAM), 84);
+    let quota_b = some!(rt::socket_create(cap, SOCKET_DATAGRAM), 85);
+    need!(
+        rt::socket_create(cap, SOCKET_STREAM).map_err(status)
+            == Err(phoenix_syscall_abi::SYSCALL_STATUS_RESOURCE_EXHAUSTED as u64),
+        86
+    );
+    some!(rt::socket_close(quota_a), 87);
+    some!(rt::socket_close(quota_b), 88);
+    let udp = some!(rt::socket_create(cap, SOCKET_DATAGRAM), 42);
+    need!(rt::socket_bind(udp, 0).map_err(status) == Err(BAD), 43);
+    some!(rt::socket_bind(udp, 9200), 44);
+    need!(
+        rt::socket_connect(udp, [192, 0, 2, 3], 9201).map_err(status) == Err(BAD),
+        45
+    );
+    some!(rt::socket_connect(udp, PEER, 9201), 46);
+    let mut buf = [0_u8; 16];
+    need!(
+        rt::socket_recv(udp, &mut buf).map_err(status) == Err(AGAIN),
+        47
+    );
+    need!(
+        rt::phoenix_socket_send(udp.raw(), core::ptr::null(), 513).status == BAD,
+        48
+    );
+    need!(
+        rt::phoenix_socket_recv(udp.raw(), 0x4600_3fff as *mut u8, 2).status == BAD,
+        49
+    );
+    need!(
+        rt::phoenix_socket_recv(udp.raw(), b"readonly".as_ptr() as *mut u8, 2).status == BAD,
+        50
+    );
+    let mut sent = false;
+    for _ in 0..250_000 {
+        match rt::socket_send(udp, b"socket-udp") {
+            Ok(10) => {
+                sent = true;
+                break;
+            }
+            Err(e) if e.status() == AGAIN => core::hint::spin_loop(),
+            _ => return 51,
+        }
+    }
+    need!(sent, 51);
+    log!(b"socket userspace udp sent: OK\n", 52);
+    let mut short = [0; 2];
+    let mut ready = false;
+    for _ in 0..250_000 {
+        match rt::socket_recv(udp, &mut short) {
+            Err(e) if e.status() == AGAIN => core::hint::spin_loop(),
+            Err(e) if e.status() == BAD => {
+                ready = true;
+                break;
+            }
+            _ => return 53,
+        }
+    }
+    need!(ready, 54);
+    need!(
+        rt::phoenix_socket_recv(udp.raw(), b"readonly".as_ptr() as *mut u8, 8).status == BAD,
+        55
+    );
+    need!(
+        rt::socket_recv(udp, &mut buf) == Ok(8) && &buf[..8] == b"peer-udp",
+        56
+    );
+    some!(rt::socket_close(udp), 57);
+    need!(rt::socket_close(udp).map_err(status) == Err(BAD), 58);
+    log!(b"socket userspace udp received stale denied: OK\n", 59);
+
+    let tcp = some!(rt::socket_create(cap, SOCKET_STREAM), 60);
+    some!(rt::socket_bind(tcp, 9300), 61);
+    need!(
+        rt::socket_connect(tcp, PEER, 9301).map_err(status) == Err(AGAIN),
+        62
+    );
+    log!(b"socket userspace tcp syn ready: OK\n", 63);
+    let mut ready = false;
+    for _ in 0..250_000 {
+        match rt::socket_connect(tcp, PEER, 9301) {
+            Ok(()) => {
+                ready = true;
+                break;
+            }
+            Err(e) if e.status() == AGAIN => core::hint::spin_loop(),
+            _ => return 64,
+        }
+    }
+    need!(ready, 65);
+    // Peer SYN-ACK advertises MSS=10. A permanent 11-byte write must
+    // fail twice without TX, rather than leave userspace retrying EAGAIN.
+    for _ in 0..2 {
+        need!(
+            matches!(rt::socket_send(tcp, b"socket-tcp!"), Err(e)
+                if e.status() == BAD && rt::errno_from_status(e.status()) == rt::ERRNO_EINVAL),
+            93
+        );
+    }
+    let mut sent = false;
+    for _ in 0..250_000 {
+        match rt::socket_send(tcp, b"socket-tcp") {
+            Ok(10) => {
+                sent = true;
+                break;
+            }
+            Err(e) if e.status() == AGAIN => core::hint::spin_loop(),
+            _ => return 66,
+        }
+    }
+    need!(sent, 66);
+    log!(b"socket userspace tcp data sent: OK\n", 67);
+    let mut first = [0; 3];
+    let mut ready = false;
+    for _ in 0..250_000 {
+        match rt::socket_recv(tcp, &mut first) {
+            Ok(3) => {
+                ready = true;
+                break;
+            }
+            Err(e) if e.status() == AGAIN => core::hint::spin_loop(),
+            _ => return 68,
+        }
+    }
+    need!(ready && &first == b"pee", 69);
+    need!(
+        rt::socket_recv(tcp, &mut buf) == Ok(5) && &buf[..5] == b"r-tcp",
+        70
+    );
+    let mut closed = false;
+    for _ in 0..250_000 {
+        match rt::socket_close(tcp) {
+            Ok(()) => {
+                closed = true;
+                break;
+            }
+            Err(e) if e.status() == AGAIN => core::hint::spin_loop(),
+            _ => return 71,
+        }
+    }
+    need!(closed, 71);
+    log!(b"socket userspace tcp received closed: OK\n", 72);
+
+    let listener = some!(rt::socket_create(cap, SOCKET_STREAM), 73);
+    some!(rt::socket_bind(listener, 9400), 74);
+    some!(rt::socket_listen(listener, PEER, 9401), 75);
+    need!(
+        rt::socket_accept(listener).map_err(status) == Err(AGAIN),
+        76
+    );
+    log!(b"socket userspace passive listening: OK\n", 77);
+    let mut accepted = None;
+    for _ in 0..250_000 {
+        match rt::socket_accept(listener) {
+            Ok(h) => {
+                accepted = Some(h);
+                break;
+            }
+            Err(e) if e.status() == AGAIN => core::hint::spin_loop(),
+            _ => return 78,
+        }
+    }
+    let Some(child) = accepted else {
+        return 79;
+    };
+    need!(
+        child != listener && rt::socket_close(listener).map_err(status) == Err(BAD),
+        80
+    );
+    need!(
+        rt::socket_recv(child, &mut buf) == Ok(7) && &buf[..7] == b"passive",
+        81
+    );
+    let mut sent = false;
+    for _ in 0..250_000 {
+        match rt::socket_send(child, b"accepted") {
+            Ok(8) => {
+                sent = true;
+                break;
+            }
+            Err(e) if e.status() == AGAIN => core::hint::spin_loop(),
+            _ => return 82,
+        }
+    }
+    need!(sent, 82);
+    let mut closed = false;
+    for _ in 0..250_000 {
+        match rt::socket_close(child) {
+            Ok(()) => {
+                closed = true;
+                break;
+            }
+            Err(e) if e.status() == AGAIN => core::hint::spin_loop(),
+            _ => return 89,
+        }
+    }
+    need!(closed, 89);
+    log!(b"socket userspace passive accepted: OK\n", 83);
+    // Намеренно оставить connected datagram: exit cleanup не зависит от TX.
+    let leaked = some!(rt::socket_create(cap, SOCKET_DATAGRAM), 90);
+    some!(rt::socket_bind(leaked, 9500), 91);
+    some!(rt::socket_connect(leaked, PEER, 9501), 92);
+    SUCCESS
 }
 
 #[panic_handler]

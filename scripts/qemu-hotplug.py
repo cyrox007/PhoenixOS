@@ -724,6 +724,64 @@ def exchange_dns_stage(connection, stage):
     print(f"DNS host stage: OK stage={stage+1} tx={int(stage in outgoing)} rx=1",flush=True)
 
 
+IPV6_MARKERS = [
+    "ipv6 request sent: OK",
+    "ipv6 wrong mac rejected: OK",
+    "ipv6 wrong address rejected: OK",
+    "ipv6 version rejected: OK",
+    "ipv6 length rejected: OK",
+    "ipv6 extension rejected: OK",
+    "ipv6 padding rejected: OK",
+    "ipv6 exact reply accepted: OK",
+    "ipv6 host request answered: OK",
+]
+
+
+def ipv6_frame(to_host, payload, traffic_class, flow_label, hop_limit, mode="valid"):
+    guest,host=bytes.fromhex("525400123456"),bytes.fromhex("020000000002")
+    guest_ip,host_ip=(bytes.fromhex("20010db8000000000000000000000001"),
+                      bytes.fromhex("20010db8000000000000000000000002"))
+    source_mac,dest_mac=(guest,host) if to_host else (host,guest)
+    source,dest=(guest_ip,host_ip) if to_host else (host_ip,guest_ip)
+    if mode=="mac":
+        source_mac=bytes.fromhex("020000000003")
+    if mode=="address":
+        source=source[:-1]+b"\x03"
+    version=4 if mode=="version" else 6
+    length=len(payload)+2 if mode=="length" else len(payload)
+    next_header=44 if mode=="extension" else 253
+    first=(version<<28)|(traffic_class<<20)|flow_label
+    frame=(dest_mac+source_mac+b"\x86\xdd"+struct.pack("!IHBB",first,length,next_header,hop_limit)
+           +source+dest+payload).ljust(60,b"\x00")
+    if mode=="padding":
+        frame=frame[:-1]+b"\x01"
+    return frame
+
+
+def ipv6_end_gate():
+    return (bytes.fromhex("52540012345602000000000288b5")+b"ipv6-end").ljust(60,b"\x00")
+
+
+def exchange_ipv6_stage(connection, stage):
+    outgoing={
+        0:ipv6_frame(True,b"phx-v6",0xab,0x54321,64),
+        8:ipv6_frame(True,b"echo-v6",0x12,0xabcde,48),
+    }
+    incoming={i:ipv6_frame(False,b"peer6",0x3c,0x12345,32,mode)
+              for i,mode in enumerate(("mac","address","version","length","extension","padding","valid"))}
+    incoming[7]=ipv6_frame(False,b"hello-v6",0,0x34567,64)
+    incoming[8]=ipv6_end_gate()
+    if stage in outgoing:
+        expect_net_frame(connection,outgoing[stage],IPV6_MARKERS[stage])
+    import select
+    if select.select([connection],[],[],0.1)[0]:
+        sample=connection.recv(4,socket.MSG_PEEK)
+        if not sample:
+            raise RuntimeError("IPv6: EOF до разрешения gate")
+        raise RuntimeError(f"IPv6: неожиданный TX prefix={sample.hex()}")
+    send_net_frame(connection,incoming[stage])
+    print(f"IPv6 host stage: OK stage={stage+1} tx={int(stage in outgoing)} rx=1",flush=True)
+
 def main():
     if len(sys.argv) != 5:
         raise SystemExit("Применение: qemu-hotplug.py <образ> <OVMF_CODE> <OVMF_VARS> <журнал>")
@@ -760,6 +818,7 @@ def main():
         netconsole_stage = 0
         dhcp_stage = 0
         dns_stage = 0
+        ipv6_stage = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -891,6 +950,11 @@ def main():
                             raise RuntimeError("DNS: нарушение порядка этапов")
                         exchange_dns_stage(net_host,dns_stage)
                         dns_stage+=1
+                    if any(marker in line for marker in IPV6_MARKERS):
+                        if dns_stage!=len(DNS_MARKERS) or ipv6_stage>=len(IPV6_MARKERS) or IPV6_MARKERS[ipv6_stage] not in line:
+                            raise RuntimeError("IPv6: нарушение порядка этапов")
+                        exchange_ipv6_stage(net_host,ipv6_stage)
+                        ipv6_stage+=1
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -1018,8 +1082,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or loopback_stage != 1 or netconsole_stage != 1 or dhcp_stage != len(DHCP_MARKERS) or dns_stage != len(DNS_MARKERS):
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3, loopback, network console, DHCP и DNS обмена")
+            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or loopback_stage != 1 or netconsole_stage != 1 or dhcp_stage != len(DHCP_MARKERS) or dns_stage != len(DNS_MARKERS) or ipv6_stage != len(IPV6_MARKERS):
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3, loopback, network console, DHCP, DNS и IPv6 обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

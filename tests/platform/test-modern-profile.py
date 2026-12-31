@@ -361,6 +361,51 @@ class ModernProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
                 QEMU.exchange_dns_stage(a,10)
 
+    def test_host_ipv6_exact_transcript(self):
+        # Independent literal request/response headers (Ethernet + 40 B IPv6).
+        guest="525400123456"
+        host="020000000002"
+        guest_ip="20010db8000000000000000000000001"
+        host_ip="20010db8000000000000000000000002"
+        request=bytes.fromhex(host+guest+"86dd"+"6ab543210006fd40"+guest_ip+host_ip)+b"phx-v6"
+        reply=bytes.fromhex(host+guest+"86dd"+"612abcde0007fd30"+guest_ip+host_ip)+b"echo-v6"
+        self.assertEqual(QEMU.ipv6_frame(True,b"phx-v6",0xab,0x54321,64),request)
+        self.assertEqual(QEMU.ipv6_frame(True,b"echo-v6",0x12,0xabcde,48),reply)
+        incoming=[QEMU.ipv6_frame(False,b"peer6",0x3c,0x12345,32,mode)
+                  for mode in ("mac","address","version","length","extension","padding","valid")]
+        incoming += [QEMU.ipv6_frame(False,b"hello-v6",0,0x34567,64),QEMU.ipv6_end_gate()]
+        valid=bytes.fromhex(guest+host+"86dd"+"63c123450005fd20"+host_ip+guest_ip)+b"peer6\x00"
+        self.assertEqual(incoming[6],valid)
+        self.assertEqual(incoming[0][6:12],bytes.fromhex("020000000003"))
+        self.assertEqual(incoming[1][37],3)
+        self.assertEqual(incoming[2][14]>>4,4)
+        self.assertEqual(incoming[3][18:20],b"\x00\x07")
+        self.assertEqual(incoming[4][20],44)
+        self.assertEqual(incoming[5][-1],1)
+        tx={0:request,8:reply}
+        a,b=socket.socketpair()
+        with a,b:
+            a.settimeout(1);b.settimeout(1)
+            for stage in range(len(QEMU.IPV6_MARKERS)):
+                if stage in tx:
+                    QEMU.send_net_frame(b,tx[stage])
+                QEMU.exchange_ipv6_stage(a,stage)
+                QEMU.expect_net_frame(b,incoming[stage],"fixture IPv6 RX")
+            self.assertEqual((len(tx),len(incoming)),(2,9))
+            QEMU.send_net_frame(b,request)
+            with self.assertRaisesRegex(RuntimeError,"неожиданный TX prefix="):
+                QEMU.exchange_ipv6_stage(a,7)
+            QEMU.expect_net_frame(a,request,"fixture unexpected frame drain")
+            QEMU.send_net_frame(b,reply)
+            QEMU.send_net_frame(b,request)
+            with self.assertRaisesRegex(RuntimeError,"неожиданный TX prefix="):
+                QEMU.exchange_ipv6_stage(a,8)
+        a,b=socket.socketpair()
+        with a:
+            b.close()
+            with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):
+                QEMU.exchange_ipv6_stage(a,7)
+
     def test_host_loopback_quiet_gate(self):
         a,b=socket.socketpair()
         with a,b:

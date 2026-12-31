@@ -266,6 +266,15 @@
 - [x] консольная настройка сети — ограниченная локальная конфигурация software route 127.0.0.1 через штатный phxsh net status / net loopback on|off (#373), отдельная device capability READ/READ|WRITE, register-only 0x148, без force close. [CI/KVM №52868280304](https://github.com/cyrox007/PhoenixOS/actions/runs/52868280304/job/163666948619) подтвердил настоящее чтение/изменение из CPL3 shell, отказ socket/READ-only capability и busy/invalid command, сохранение RX, off блокирует loopback, on восстанавливает фактическую self delivery; independent host quiet zero TX, 44TX/60RX и 8 DMA pages, прежний полный boot. Не общая IP/route/DNS конфигурация, не remote shell. [Контракт](docs/network-console.md);
 - [x] сетевые проверки в QEMU — единая изолированная регрессия реализованного профиля 0.4 на #373: [CI/KVM №52868916284](https://github.com/cyrox007/PhoenixOS/actions/runs/52868916284/job/163669091234), 44TX/60RX, возврат 8 DMA pages, 10 raw frames, ARP/ICMP/UDP/TCP, native CPL3 sockets, loopback/config zero TX, DHCP/DNS и полный прежний boot/3 read-only diagnostics. [Матрица приёмки и ограничения](docs/network-qemu-acceptance.md). Независимые IOMMU/IVRS зелёные; физический Ethernet не проверен.
 
+## 0.5 — Первый программный сетевой срез
+
+- [ ] IPv6: фиксированный no_std заголовок и статический on-link unicast
+  сосед, экспериментальный Next Header 253 в изолированной QEMU socketpair;
+  локальный codec/host fixture, приёмка полного hosted KVM ещё требуется:
+  [контракт](docs/ipv6.md). ICMPv6/NDP и дальнейшие задачи — отдельно.
+
+Эта очередь не закрывает физический Ethernet этапа 0.4 и физический DMA.
+
 ## Правило выполнения
 
 Каждая задача выполняется отдельной небольшой веткой. До слияния обязательны профильные тесты, затем полная автоматическая проверка. Если изменение меняет фактическую границу этапа, одновременно обновляются `TASKS.md`, `ROADMAP.md` и `STATUS.md`.

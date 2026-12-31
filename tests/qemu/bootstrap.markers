@@ -85,7 +85,17 @@ dns answer accepted next query: OK
 dns negative reply third query: OK
 dns timeout late reply rejected: OK
 dns final quiet gate: OK
-virtio net shutdown: OK pages=8 tx=44 rx=60 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 invalid_rx=16 wrong_port=1
+ipv6 request sent: OK
+ipv6 wrong mac rejected: OK
+ipv6 wrong address rejected: OK
+ipv6 version rejected: OK
+ipv6 length rejected: OK
+ipv6 extension rejected: OK
+ipv6 padding rejected: OK
+ipv6 exact reply accepted: OK
+ipv6 host request answered: OK
+ipv6 final quiet gate: OK
+virtio net shutdown: OK pages=8 tx=46 rx=69 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 invalid_rx=22 wrong_port=1
 reference edu driver: OK
 reference edu irq dma: OK
 graphics profile discovery: OK profile=virtio-gpu vendor=1af4 id=1050

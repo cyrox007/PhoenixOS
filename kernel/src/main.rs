@@ -998,7 +998,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         "INFO",
         format_args!(
-            "virtio net shutdown: OK pages={returned} tx=44 rx=60 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 invalid_rx=16 wrong_port=1"
+            "virtio net shutdown: OK pages={returned} tx=46 rx=69 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 invalid_rx=22 wrong_port=1"
         ),
     );
 
@@ -3467,6 +3467,105 @@ fn dns_virtual_probe(
     assert_eq!(&input[14..21], b"dns-end");
     assert!(input[21..60].iter().all(|b| *b == 0));
     serial::line(out, "INFO", format_args!("dns final quiet gate: OK"));
+    ipv6_virtual_probe(interface.into_device(), input, out, wait_frame)
+}
+
+/// Только изолированная QEMU socketpair со статическим IPv6 unicast-соседом.
+/// Передача экспериментальной полезной нагрузки не включает transport stack.
+#[inline(never)]
+fn ipv6_virtual_probe(
+    device: virtio_net::ActiveNet,
+    input: &mut [u8],
+    out: &mut serial::Com1,
+    wait_frame: fn(
+        &mut phoenix_network::NetworkInterface<virtio_net::ActiveNet>,
+        &mut [u8],
+    ) -> usize,
+) -> virtio_net::ActiveNet {
+    use phoenix_network::{
+        MacAddress, NetworkInterface,
+        ipv6::{Address, Error, NEXT_HEADER_EXPERIMENTAL, Peer, PeerError},
+    };
+    let mut interface = NetworkInterface::new(device);
+    let local = Address::new([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]).unwrap();
+    let remote = Address::new([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]).unwrap();
+    let peer = Peer::new(
+        local,
+        interface.info().mac_address(),
+        remote,
+        MacAddress::new([2, 0, 0, 0, 0, 2]).unwrap(),
+    )
+    .unwrap();
+    let mut packet = [0; 64];
+    let mut frame = [0; 80];
+    peer.send(
+        &mut interface,
+        NEXT_HEADER_EXPERIMENTAL,
+        0xab,
+        0x54321,
+        64,
+        b"phx-v6",
+        &mut packet,
+        &mut frame,
+    )
+    .expect("IPv6 request");
+    serial::line(out, "INFO", format_args!("ipv6 request sent: OK"));
+    for (error, marker) in [
+        (PeerError::WrongPeer, "ipv6 wrong mac rejected: OK"),
+        (PeerError::WrongPeer, "ipv6 wrong address rejected: OK"),
+        (
+            PeerError::Packet(Error::Version),
+            "ipv6 version rejected: OK",
+        ),
+        (
+            PeerError::Packet(Error::Truncated),
+            "ipv6 length rejected: OK",
+        ),
+        (
+            PeerError::Packet(Error::UnsupportedNextHeader),
+            "ipv6 extension rejected: OK",
+        ),
+        (PeerError::Padding, "ipv6 padding rejected: OK"),
+    ] {
+        let len = wait_frame(&mut interface, input);
+        assert_eq!(peer.receive(&input[..len]), Err(error));
+        serial::line(out, "INFO", format_args!("{marker}"));
+    }
+    let len = wait_frame(&mut interface, input);
+    let reply = peer.receive(&input[..len]).expect("IPv6 reply");
+    assert_eq!(reply.header.source, remote);
+    assert_eq!(reply.header.destination, local);
+    assert_eq!(reply.header.traffic_class, 0x3c);
+    assert_eq!(reply.header.flow_label, 0x12345);
+    assert_eq!(reply.header.next_header, NEXT_HEADER_EXPERIMENTAL);
+    assert_eq!(reply.header.hop_limit, 32);
+    assert_eq!(reply.payload, b"peer6");
+    serial::line(out, "INFO", format_args!("ipv6 exact reply accepted: OK"));
+    let len = wait_frame(&mut interface, input);
+    let request = peer.receive(&input[..len]).expect("IPv6 host request");
+    assert_eq!(request.header.next_header, NEXT_HEADER_EXPERIMENTAL);
+    assert_eq!(request.payload, b"hello-v6");
+    peer.send(
+        &mut interface,
+        NEXT_HEADER_EXPERIMENTAL,
+        0x12,
+        0xabcde,
+        48,
+        b"echo-v6",
+        &mut packet,
+        &mut frame,
+    )
+    .expect("IPv6 guest response");
+    serial::line(out, "INFO", format_args!("ipv6 host request answered: OK"));
+    let len = wait_frame(&mut interface, input);
+    assert_eq!(len, 60);
+    assert_eq!(
+        &input[..14],
+        &[0x52, 0x54, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5]
+    );
+    assert_eq!(&input[14..22], b"ipv6-end");
+    assert!(input[22..60].iter().all(|b| *b == 0));
+    serial::line(out, "INFO", format_args!("ipv6 final quiet gate: OK"));
     interface.into_device()
 }
 

@@ -213,6 +213,12 @@ class ModernProfileTests(unittest.TestCase):
         self.assertEqual(QEMU.internet_checksum(request[14:34]), 0)
         self.assertEqual(QEMU.internet_checksum(bytes([192,0,2,1,192,0,2,2])+bytes.fromhex("00060014")+request[34:54]), 0)
         self.assertEqual(request[54:], bytes(6))
+        first_fin=QEMU.TCP_STAGES[7][2]
+        repeated_fin=QEMU.TCP_STAGES[8][2]
+        self.assertEqual(first_fin[1:],(209,111,25,b"fin-tail",False))
+        self.assertEqual(repeated_fin[1:],first_fin[1:])
+        self.assertEqual(QEMU.TCP_STAGES[8][1][0][1:],(111,218,16,b""))
+        self.assertEqual(QEMU.TCP_STAGES[9][1][0][1:],(111,218,16,b""))
         host, guest = socket.socketpair()
         with host, guest:
             host.settimeout(1)

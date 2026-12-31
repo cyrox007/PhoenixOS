@@ -100,6 +100,28 @@ class ModernProfileTests(unittest.TestCase):
         args[index] = args[index].replace("disable-legacy=on", "disable-legacy=off")
         self.check_rejected(args)
 
+    def test_extra_nic_without_backend_is_rejected(self):
+        for device in (
+            "virtio-net-pci,id=extra",
+            "virtio-net-pci,id=extra,netdev=phoenix-net",
+            "e1000,id=extra",
+            "rtl8139,id=extra",
+            '{"driver":"e1000","id":"extra"}',
+        ):
+            with self.subTest(device=device):
+                self.check_rejected(self.arguments + ["-device", device])
+
+    def test_canonical_profile_accepts_dynamic_paths_fd_and_fault_log(self):
+        from unittest.mock import patch
+        with patch.dict("os.environ", {"PHOENIXOS_QEMU_FAULT_LOG": "custom-fault.log"}):
+            command = QEMU.build_qemu_command(
+                "custom.efi.img", "firmware.fd", "vars.fd", "data.img", "private.sock", net_fd=17,
+            )
+        QEMU.validate_modern_qemu_profile(command)
+        self.assertIn("socket,id=phoenix-net,fd=17", command)
+        self.assertIn("custom-fault.log", command)
+        self.assertEqual(command.count("-nodefaults"), 1)
+
     def test_host_exchange_checks_bytes_and_returns_exact_reply(self):
         guest_mac = bytes.fromhex("525400123456")
         host_mac = bytes.fromhex("020000000002")
@@ -213,6 +235,12 @@ class ModernProfileTests(unittest.TestCase):
         self.assertEqual(QEMU.internet_checksum(request[14:34]), 0)
         self.assertEqual(QEMU.internet_checksum(bytes([192,0,2,1,192,0,2,2])+bytes.fromhex("00060014")+request[34:54]), 0)
         self.assertEqual(request[54:], bytes(6))
+        first_fin=QEMU.TCP_STAGES[7][2]
+        repeated_fin=QEMU.TCP_STAGES[8][2]
+        self.assertEqual(first_fin[1:],(209,111,25,b"fin-tail",False))
+        self.assertEqual(repeated_fin[1:],first_fin[1:])
+        self.assertEqual(QEMU.TCP_STAGES[8][1][0][1:],(111,218,16,b""))
+        self.assertEqual(QEMU.TCP_STAGES[9][1][0][1:],(111,218,16,b""))
         host, guest = socket.socketpair()
         with host, guest:
             host.settimeout(1)
@@ -243,8 +271,8 @@ class ModernProfileTests(unittest.TestCase):
         self.assertEqual(len(QEMU.socket_gate()),60)
         self.assertEqual(QEMU.socket_end_gate()[14:24],b"socket-end")
         self.assertEqual(len(QEMU.socket_end_gate()),60)
-        def tcp(to_host, ipid, seq, ack, flags, data=b"", ports=(9300,9301)):
-            return QEMU.tcp_frame(to_host,ipid,seq,ack,flags,data,ports=ports)
+        def tcp(to_host, ipid, seq, ack, flags, data=b"", ports=(9300,9301), mss=512):
+            return QEMU.tcp_frame(to_host,ipid,seq,ack,flags,data,ports=ports,mss=mss)
         txs={
             0:[QEMU.udp_frame(guest_mac,host_mac,guest_ip,host_ip,0x2601,9200,9201,b"socket-udp")],
             2:[tcp(True,0x2602,1000,0,2)],
@@ -255,10 +283,11 @@ class ModernProfileTests(unittest.TestCase):
         }
         rxs={
             0:[QEMU.udp_frame(host_mac,guest_mac,host_ip,guest_ip,0x4601,9201,9200,b"peer-udp")],
-            2:[tcp(False,0x4602,2000,1001,18)],
+            2:[tcp(False,0x4602,2000,1001,18,mss=10)],
             3:[tcp(False,0x4603,2001,1011,24,b"peer-tcp")],
             5:[tcp(False,0x4604,3000,0,2,ports=(9400,9401)),tcp(False,0x4605,3001,66537,24,b"passive",ports=(9400,9401))]
         }
+        self.assertEqual(rxs[2][0][54:58],bytes.fromhex("0204000a"))
         host,guest=socket.socketpair()
         with host,guest:
             host.settimeout(1)

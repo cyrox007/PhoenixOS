@@ -40,9 +40,15 @@ gates по 1.05 с, preferred/deprecated/expired; итог 57TX/99RX и
 сети. Виртуальная 0.4 — 10/11, physical Ethernet открыт, DMA15/17.
 
 Следующая ограниченная [DHCPv6 IA_NA транзакция](docs/dhcpv6-candidate.md)
-создана в отдельном кандидате от #377; полный hosted KVM ещё требуется.
-Результат только unassigned LeaseCandidate; DHCPv6 DAD/использование
-адреса не реализованы.
+подтверждена в stacked #378 от #377:
+[CI/KVM №52926307535](https://github.com/cyrox007/PhoenixOS/actions/runs/52926307535/job/163858146837)
+на точном `9c5dd3a864ed7328ea0b9ab9e1677335e6f16d8c`, 20 host stages,
+15 отказов, quiet timeout 4.05 с, late reply/new XIDs/retry/expiry,
+61TX/119RX и 8 возвращённых DMA pages, прежний полный boot и 3
+read-only диагностики. Только unassigned LeaseCandidate:
+DHCPv6 DAD/использование адреса не реализованы, верхний критерий
+DHCPv6 остаётся открытым. Virtual 0.4 10/11, physical Ethernet
+открыт, DMA15/17.
 
 ## Сводная изолированная сетевая приёмка 0.4 в QEMU
 

@@ -61,7 +61,41 @@ quiet gate; no assigned address. Ожидаемые общие счётчики
 3 read-only diagnostics и virtual EDU DMA physical-asus denied
 обязательны.
 
-Локальные Rust/host fixture и сборка ещё не заменяют реальный hosted
-KVM. Критерий пока не отмечен до полного exact CI3/3 и сырого лога
-реальной загрузки; затем docs-only final CI. Полный DHCPv6/usable
-address требует отдельного DAD и дальнейшей работы.
+## Доказательства hosted KVM (transaction-only candidate)
+
+Точный HEAD `9c5dd3a864ed7328ea0b9ab9e1677335e6f16d8c`,
+tree `f78cd43487f882039d1eb50ba30c5de064ebe605`:
+
+- [CI/KVM №52926307535 / job 163858146837](https://github.com/cyrox007/PhoenixOS/actions/runs/52926307535/job/163858146837)
+  — SUCCESS; [IOMMU №52926307533](https://github.com/cyrox007/PhoenixOS/actions/runs/52926307533),
+  [IVRS №52926307521](https://github.com/cyrox007/PhoenixOS/actions/runs/52926307521)
+  — SUCCESS (3/3).
+- В сыром логе реальной гостевой загрузки (не host unit test): stages
+  1–20, 15 отрицательных кадров, включая mandatory zero/bad UDP
+  checksum, strict peer/IDs/options/ports/addresses/lifetimes,
+  stage15 quiet=4.05, request timeout, late/stale rejection и новый
+  XID retry, `dhcpv6 unassigned candidate expiry: OK`,
+  `dhcpv6 final quiet gate: OK`. Итог
+  `virtio net shutdown: OK pages=8 tx=61 rx=119 wrap=1 ... dhcpv6_candidate=1 invalid_rx=53 wrong_port=1`.
+- Полная предшествующая сеть: raw10, ARP/ICMP/UDP, TCP13, CPL3 socket9,
+  loopback/netcfg quiet, DHCP9/DNS11/IPv6 9/ICMPv6/NDP15/SLAAC15
+  включая реальный SLAAC DAD. NVMe/PhoenixFS, снимки GPU, xHCI USB,
+  user mode, штатное завершение, три read-only диагностики (12 CPU
+  в том числе). Отдельный QEMU EDU DMA
+  `physical-asus=denied iommu-domain=unverified`.
+- Локально pinned nightly Rust634/634 (network102), host fixture21/21,
+  10 platform suites, formatting/serial/C, target check/release/UEFI.
+  GPT primary/backup CRC и FAT16 ESP проверены: embedded ELF
+  SHA256 `0d48f27a030d9040507e8ee9b18d15df1f46813da5b997b377c7405041c4f15f`
+  байт-в-байт compiler artifact; UEFI
+  SHA256 `d447f64a037d8eacd573590e9ff36ecda7f4b7e82d840bfaecf5c7cb98fe4a2b`.
+  Embedded kernel_main stack60184B, SLAAC helper6200B/new DHCPv6
+  helper7000B; boot stack256KiB и guards unchanged.
+
+Только ограниченная DHCPv6 transaction proof подтверждена в stacked
+#378. Верхний DHCPv6 criterion намеренно оставлен незакрытым:
+RFC9915 требует DAD перед использованием адреса, и DAD самого
+DHCPv6 IAADDR в этом срезе не выполнен. Никакого usable/assigned address
+не получено, 0.5 целиком не завершён; virtual 0.4 10/11, physical
+Ethernet открыт, DMA15/17, develop unchanged. После документационной
+правки весь официальный CI повторяется до Ready.

@@ -296,11 +296,14 @@
   interface/route/DNS изменения и не полноценный SLAAC. Develop не слит.
 
 - [ ] DHCPv6: первый ограниченный IA_NA transaction candidate
-  (Solicit/Advertise/Request/Reply), mandatory UDPv6 checksum,
-  строгий peer/DUID/IAID/XID/options, timeout/expiry;
-  [контракт](docs/dhcpv6-candidate.md). Полная hosted KVM-приёмка
-  ещё требуется. Не usable address: DAD/Decline не выполнены, полное
-  DHCPv6 остаётся открытым.
+  (Solicit/Advertise/Request/Reply) подтверждён в #378:
+  [реальный CI/KVM №52926307535](https://github.com/cyrox007/PhoenixOS/actions/runs/52926307535/job/163858146837),
+  20 host stages, 15 отказов, mandatory UDPv6 checksum, строгий
+  peer/DUID/IAID/XID/options, quiet timeout 4.05 с, retry/expiry,
+  61TX/119RX, возврат 8 DMA pages и полный прежний boot.
+  [Контракт](docs/dhcpv6-candidate.md). **Не usable address**:
+  DHCPv6 DAD/Decline не выполнены, верхний критерий не отмечается
+  до отдельной actual DAD приёмки. Develop не слит.
 
 Эта очередь не закрывает физический Ethernet этапа 0.4 и физический DMA.
 

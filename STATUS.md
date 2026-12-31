@@ -13,9 +13,14 @@
 оборудования. Составная виртуальная 0.4 — 10/11, физический Ethernet
 открыт, DMA 15/17; develop не изменён.
 
-Следующий ограниченный срез [ICMPv6/NDP](docs/icmpv6-ndp.md) реализован
-в отдельном кандидате от #375, но полный hosted KVM ещё требуется;
-до него критерий не засчитывается.
+Следующий ограниченный срез [ICMPv6/NDP](docs/icmpv6-ndp.md) подтверждён
+в stacked #376 от #375: [CI/KVM №52920868205](https://github.com/cyrox007/PhoenixOS/actions/runs/52920868205/job/163840359285)
+на точном `8985ceae951972350fb1a3a37647290879e9eafa`, 15 host stages,
+multicast NS и solicited NA в обоих направлениях, Echo odd/even data,
+9 отказов, quiet gates, итог 50TX/84RX и возврат 8 DMA pages; прежний
+полный boot и три read-only диагностики. Только один bounded on-link
+resolver; не RA/DAD/SLAAC/DHCPv6, не полный NUD/MLD, не физическая сеть.
+Виртуальная 0.4 — 10/11, физический Ethernet открыт, DMA15/17.
 
 ## Сводная изолированная сетевая приёмка 0.4 в QEMU
 

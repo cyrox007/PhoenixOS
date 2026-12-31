@@ -277,11 +277,14 @@
   [Контракт и границы](docs/ipv6.md). ICMPv6/NDP и дальнейшие задачи — отдельно;
   develop не слит.
 
-- [ ] ICMPv6/NDP: первый scoped on-link срез, Echo Request/Reply и один
-  NS/solicited NA resolver с проверкой multicast destination, hop255,
-  checksum, адресов, options и flags; [контракт](docs/icmpv6-ndp.md).
-  Полная hosted KVM-приёмка ещё требуется. RA/DAD/SLAAC и другие
-  задачи остаются отдельно.
+- [x] ICMPv6/NDP (только ограниченный stacked-кандидат #376):
+  Echo Request/Reply и один NS/solicited NA resolver с проверкой
+  multicast destination, hop255, checksum, адресов, options и flags;
+  [реальный CI/KVM №52920868205](https://github.com/cyrox007/PhoenixOS/actions/runs/52920868205/job/163840359285)
+  подтвердил 15 host stages, actual multicast NS/NA, odd/even Echo,
+  9 отказов, quiet gates, 50 TX / 84 RX, возврат 8 DMA pages, прежний
+  полный boot и 3 read-only диагностики. [Контракт](docs/icmpv6-ndp.md).
+  RA/DAD/SLAAC и другие задачи отдельно. Develop не слит.
 
 Эта очередь не закрывает физический Ethernet этапа 0.4 и физический DMA.
 

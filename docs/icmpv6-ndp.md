@@ -53,6 +53,36 @@ pages. Весь ранее подтверждённый boot NVMe/PhoenixFS/GPU/
 3 отдельные read-only диагностические загрузки и virtual EDU DMA
 с отказом physical-asus обязательны.
 
-Локальные Rust/host fixture и сборка не заменяют реальный hosted
-KVM. Критерий пока не отмечен; нужен полный exact CI3/3 и сырой лог
-реального multicast exchange, затем documentation-only final CI.
+## Доказательства hosted KVM (scoped candidate)
+
+Точный HEAD `8985ceae951972350fb1a3a37647290879e9eafa`,
+tree `ec41c61ba1f4b7ad5ade0bcef9568fc4ba49ddd0`:
+
+- [CI/KVM №52920868205 / job 163840359285](https://github.com/cyrox007/PhoenixOS/actions/runs/52920868205/job/163840359285)
+  — SUCCESS; [IOMMU №52920868039](https://github.com/cyrox007/PhoenixOS/actions/runs/52920868039),
+  [IVRS №52920868021](https://github.com/cyrox007/PhoenixOS/actions/runs/52920868021)
+  — SUCCESS (3/3).
+- В сыром логе реальной гостевой загрузки (не host unit test): stages
+  1–15, фактическое multicast NS в обоих направлениях и solicited NA,
+  9 отклонений (включая unsolicited NA), Echo с odd/even payload и
+  финальный `icmpv6 ndp final quiet gate: OK`; итог
+  `virtio net shutdown: OK pages=8 tx=50 rx=84 wrap=1 ... ipv6=2 ndp=2 icmpv6=2 invalid_rx=31 wrong_port=1`.
+- Полная предшествующая сеть: raw10, ARP/ICMP/UDP, TCP13, CPL3 socket9,
+  loopback/netcfg quiet, DHCP9/DNS11/IPv6 9; NVMe/PhoenixFS, снимки GPU,
+  xHCI USB, user mode, штатное завершение, 3 read-only диагностические
+  загрузки (12 CPU в том числе). Отдельный QEMU EDU DMA
+  `physical-asus=denied iommu-domain=unverified`.
+- Локально pinned nightly Rust622/622 (network90), host fixture19/19,
+  10 platform suites, formatting/serial/C, target check/release/UEFI.
+  GPT primary/backup CRC и FAT16 ESP проверены: embedded ELF
+  SHA256 `8532741bb8c2fcfce04158595f80832bc0f872dff0e9b7159c0fac08e896d130`
+  байт-в-байт compiler artifact; UEFI
+  SHA256 `3f3a2e17220841e3b6c3070f2f6353d4398a216bdcde88fdee735ecde25eaedc`.
+  Embedded kernel_main stack 60184B, IPv6 helper 4568B, новый
+  noinline ICMPv6/NDP helper 5656B; boot stack config 256KiB и guards
+  не изменялись.
+
+Только первый ограниченный ICMPv6/NDP-критерий отмечен в составном
+кандидате #376. 0.5 целиком не завершён; virtual 0.4 10/11, physical
+Ethernet открыт, физический DMA15/17, develop unchanged. После этой
+документационной правки весь официальный CI повторяется до Ready.

@@ -60,6 +60,39 @@ gate. Ожидаемые общие счётчики 57TX/99RX, invalid_rx=38,
 dad_conflicts=2, возврат 8 DMA pages; прежний полный boot и 3 read-only
 diagnostics, virtual EDU DMA physical-asus denied обязательны.
 
-Локальные Rust/host fixture и сборка ещё не заменяют реальный hosted
-KVM. Критерий пока не отмечен до полного exact CI3/3 и сырого лога
-реальной загрузки; затем docs-only final CI.
+## Доказательства hosted KVM (scoped candidate)
+
+Точный HEAD `4b5ef8ba363774ac946a4044ac9979b980945313`,
+tree `6570095094d793366ea132e1619051b2cb1e7d40`:
+
+- [CI/KVM №52923601225 / job 163849330101](https://github.com/cyrox007/PhoenixOS/actions/runs/52923601225/job/163849330101)
+  — SUCCESS; [IOMMU №52923601229](https://github.com/cyrox007/PhoenixOS/actions/runs/52923601229),
+  [IVRS №52923601254](https://github.com/cyrox007/PhoenixOS/actions/runs/52923601254)
+  — SUCCESS (3/3).
+- В сыром логе реальной гостевой загрузки (не host unit test): stages
+  1–15, link DAD competing NS → duplicate/retry, RA global-candidate
+  DAD conflicting NA → duplicate/reset, иной /64 успешно проходит
+  DAD. Шесть плохих RA и чужая цель с тем же solicited group отклонены.
+  Три stage quiet=1.05 (2,11,14), затем caller logical clock;
+  `slaac preferred deprecated expired lifecycle: OK`,
+  `slaac final quiet gate: OK`. Итог
+  `virtio net shutdown: OK pages=8 tx=57 rx=99 wrap=1 ... slaac=1 dad_conflicts=2 invalid_rx=38 wrong_port=1`.
+- Полная предшествующая сеть: raw10, ARP/ICMP/UDP, TCP13, CPL3 socket9,
+  loopback/netcfg quiet, DHCP9/DNS11/IPv6 9/ICMPv6/NDP15; NVMe/PhoenixFS,
+  снимки GPU, xHCI USB, user mode, штатное завершение, три read-only
+  диагностики (12 CPU в том числе). Отдельный QEMU EDU DMA
+  `physical-asus=denied iommu-domain=unverified`.
+- Локально pinned nightly Rust628/628 (network96), host fixture20/20,
+  10 platform suites, formatting/serial/C, target check/release/UEFI.
+  GPT primary/backup CRC и FAT16 ESP проверены: embedded ELF
+  SHA256 `fb9798e5e732f5f208dd3d68bd2d6150796bf6db089b08ed40d3e95dd17e8d82`
+  байт-в-байт compiler artifact; UEFI
+  SHA256 `c98fb46ef224c5122142e3f72771efad6de3fd3aed860344a77b6b3638f2b620`.
+  Embedded kernel_main stack 60184B, IPv6 helper4568B, ICMPv6/NDP
+  helper6088B, новый SLAAC helper5688B; boot stack 256KiB и guards
+  не изменялись.
+
+Только первый ограниченный SLAAC-критерий отмечен в stacked #377.
+0.5 целиком не завершён; virtual 0.4 10/11, physical Ethernet открыт,
+DMA15/17, develop unchanged. После документационной правки весь
+официальный CI повторяется до Ready.

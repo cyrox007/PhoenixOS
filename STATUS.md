@@ -22,9 +22,14 @@ multicast NS и solicited NA в обоих направлениях, Echo odd/ev
 resolver; не RA/DAD/SLAAC/DHCPv6, не полный NUD/MLD, не физическая сеть.
 Виртуальная 0.4 — 10/11, физический Ethernet открыт, DMA15/17.
 
-Следующий ограниченный срез [SLAAC](docs/slaac.md) создан в отдельном
-кандидате от #376, но полный hosted KVM ещё требуется; до него
-критерий не засчитывается.
+Следующий ограниченный срез [SLAAC](docs/slaac.md) подтверждён в
+stacked #377 от #376: [CI/KVM №52923601225](https://github.com/cyrox007/PhoenixOS/actions/runs/52923601225/job/163849330101)
+на точном `4b5ef8ba363774ac946a4044ac9979b980945313`, 15 host stages,
+link/global DAD conflicts и retry, 6 bad RA и чужая цель, 3 quiet
+gates по 1.05 с, preferred/deprecated/expired; итог 57TX/99RX и
+возврат 8 DMA pages, полный прежний boot и три read-only диагностики.
+Только один scoped lifecycle, не DHCPv6/MLD, не общая конфигурация
+сети. Виртуальная 0.4 — 10/11, physical Ethernet открыт, DMA15/17.
 
 ## Сводная изолированная сетевая приёмка 0.4 в QEMU
 

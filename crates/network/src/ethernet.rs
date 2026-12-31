@@ -7,6 +7,7 @@ pub const MAX_FRAME_LEN: usize = 1514;
 pub const BROADCAST: [u8; 6] = [0xff; 6];
 pub const ETHERTYPE_ARP: u16 = 0x0806;
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
+pub const ETHERTYPE_IPV6: u16 = 0x86dd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EthernetError {

@@ -8,6 +8,19 @@
 
 В QEMU проверены ACPI, PCIe, x2APIC, xHCI/USB HID, NVMe/PhoenixFS, VirtIO-GPU, учебный EDU с MSI и двусторонним DMA. Интерфейс замены способа DMA-адресации готов, но физический IOMMU, PAT/MTRR и реальное оборудование не испытаны. Отдельная итоговая проверка этапа 0.3 описана в `docs/audit-0.3.md`; последовательность работ — в `TASKS.md`.
 
+## 0.5: первый программный срез IPv6 (кандидат)
+
+В отдельной stacked-ветке #375 R01 от #374 R01 подтверждён ограниченный
+[IPv6 wire-слой и статический unicast peer](docs/ipv6.md).
+[CI/KVM №52918434105](https://github.com/cyrox007/PhoenixOS/actions/runs/52918434105/job/163832500555)
+на точном `b63d9569ca0bf16c2a3965d7064d0bf12c4efa9b`: 9 host stages, 6
+отклонений, quiet gate, итог 46TX/69RX и возврат 8 DMA pages; прежний
+полный boot и три read-only диагностики подтверждены. Это только первый
+ограниченный программный критерий IPv6, не полноценный IPv6 stack.
+Нет NDP/ICMPv6, transport over IPv6, внешней сети или реального
+оборудования. Составная виртуальная 0.4 — 10/11, физический Ethernet
+открыт, DMA 15/17; develop не изменён.
+
 ## Сводная изолированная сетевая приёмка 0.4 в QEMU
 
 Единая виртуальная регрессия 0.4 подтверждена на точном финальном #373 `627903a88b7b93127f155083b9343f292470a004`: [CI/KVM №52868916284](https://github.com/cyrox007/PhoenixOS/actions/runs/52868916284/job/163669091234), IOMMU №52868916336, IVRS №52868916280. Закрытая UNIX socketpair, 10 raw frames и вся накопленная цепочка ARP/ICMP/UDP/TCP/CPL3/loopback/консоль/DHCP/DNS, 44TX/60RX, 8 DMA pages возвращены; весь прежний boot и 3 пассивных диагностики успешны. **10/11 только в составной ветке приёмки**, без изменения кода; develop не слит, physical Ethernet не принят, DMA ASUS 15/17. [Матрица и ограничения](docs/network-qemu-acceptance.md).

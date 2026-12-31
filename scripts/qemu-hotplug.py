@@ -423,14 +423,14 @@ def expect_guest_udp_reply(connection):
     print("UDP host verified guest reply: OK even_data=8 checksum=1", flush=True)
 
 
-def tcp_frame(from_guest, ip_id, sequence, acknowledgement, flags, data=b"", corrupt=False, ports=(9100,9101)):
+def tcp_frame(from_guest, ip_id, sequence, acknowledgement, flags, data=b"", corrupt=False, ports=(9100,9101), mss=512):
     """Фиксированная пара для закрытой socketpair; независимый checksum Python."""
     guest, host = bytes.fromhex("525400123456"), bytes.fromhex("020000000002")
     guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
     sender_mac, destination_mac = (guest, host) if from_guest else (host, guest)
     sender_ip, destination_ip = (guest_ip, host_ip) if from_guest else (host_ip, guest_ip)
     sport, dport = ports if from_guest else ports[::-1]
-    options = bytes.fromhex("02040200") if not from_guest and flags & 2 else b""
+    options = struct.pack("!BBH",2,4,mss) if not from_guest and flags & 2 else b""
     message = struct.pack("!HHIIBBHHH", sport, dport, sequence, acknowledgement, 0x60 if options else 0x50, flags, 512, 0, 0) + options + data
     pseudo = sender_ip + destination_ip + struct.pack("!BBH", 0, 6, len(message))
     message = message[:16] + struct.pack("!H", internet_checksum(pseudo + message)) + message[18:]
@@ -452,9 +452,11 @@ TCP_STAGES = [
     ("virtio tcp checksum rejected: OK", [], (0x4505, 210, 110, 24, b"gap", False)),
     ("virtio tcp gap rejected: OK", [(0x2506, 110, 209, 16, b"")], (0x4506, 209, 111, 24, b"badack", False)),
     ("virtio tcp future ack rejected: OK", [(0x2507, 110, 209, 16, b"")], (0x4507, 210, 0, 4, b"", False)),
-    ("virtio tcp foreign reset rejected fin queued: OK", [(0x2508, 110, 209, 17, b"")], (0x4508, 209, 111, 17, b"", False)),
-    ("virtio tcp time wait: OK", [(0x2509, 111, 210, 16, b"")], (0x4509, 209, 111, 17, b"", False)),
-    ("virtio tcp duplicate fin ack closed: OK", [(0x250a, 111, 210, 16, b"")], (0x450a, 300, 0, 2, b"", False)),
+    ("virtio tcp foreign reset rejected fin queued: OK", [(0x2508, 110, 209, 17, b"")], (0x4508, 209, 111, 25, b"fin-tail", False)),
+    # Verify but intentionally disregard the first final ACK on the peer side;
+    # repeat the original TCP sequence, flags and payload (new IPv4 ID only).
+    ("virtio tcp time wait: OK", [(0x2509, 111, 218, 16, b"")], (0x4509, 209, 111, 25, b"fin-tail", False)),
+    ("virtio tcp duplicate fin ack closed: OK", [(0x250a, 111, 218, 16, b"")], (0x450a, 300, 0, 2, b"", False)),
     ("virtio tcp passive synack ready: OK", [(0x250b, 500, 301, 18, b"")], (0x450b, 301, 501, 16, b"", False)),
     ("virtio tcp passive established: OK", [], (0x450c, 301, 0, 4, b"", False)),
     ("virtio tcp peer reset: OK", [], None),
@@ -499,14 +501,14 @@ def exchange_socket_stage(connection, stage):
     guest_ip, host_ip = bytes([192,0,2,1]), bytes([192,0,2,2])
     def tx(ip_id, seq, ack, flags, data=b"",ports=(9300,9301)):
         expect_net_frame(connection,tcp_frame(True,ip_id,seq,ack,flags,data,ports=ports),SOCKET_MARKERS[stage])
-    def rx(ip_id, seq, ack, flags, data=b"",ports=(9300,9301)):
-        send_net_frame(connection,tcp_frame(False,ip_id,seq,ack,flags,data,ports=ports))
+    def rx(ip_id, seq, ack, flags, data=b"",ports=(9300,9301),mss=512):
+        send_net_frame(connection,tcp_frame(False,ip_id,seq,ack,flags,data,ports=ports,mss=mss))
     if stage==0:
         expect_net_frame(connection,udp_frame(guest,host,guest_ip,host_ip,0x2601,9200,9201,b"socket-udp"),"socket UDP")
         send_net_frame(connection,udp_frame(host,guest,host_ip,guest_ip,0x4601,9201,9200,b"peer-udp"))
     elif stage==2:
         tx(0x2602,1000,0,2)
-        rx(0x4602,2000,1001,18)
+        rx(0x4602,2000,1001,18,mss=10)
     elif stage==3:
         tx(0x2603,1001,2001,16)
         tx(0x2604,1001,2001,24,b"socket-tcp")

@@ -249,8 +249,8 @@ class ModernProfileTests(unittest.TestCase):
         self.assertEqual(len(QEMU.socket_gate()),60)
         self.assertEqual(QEMU.socket_end_gate()[14:24],b"socket-end")
         self.assertEqual(len(QEMU.socket_end_gate()),60)
-        def tcp(to_host, ipid, seq, ack, flags, data=b"", ports=(9300,9301)):
-            return QEMU.tcp_frame(to_host,ipid,seq,ack,flags,data,ports=ports)
+        def tcp(to_host, ipid, seq, ack, flags, data=b"", ports=(9300,9301), mss=512):
+            return QEMU.tcp_frame(to_host,ipid,seq,ack,flags,data,ports=ports,mss=mss)
         txs={
             0:[QEMU.udp_frame(guest_mac,host_mac,guest_ip,host_ip,0x2601,9200,9201,b"socket-udp")],
             2:[tcp(True,0x2602,1000,0,2)],
@@ -261,10 +261,11 @@ class ModernProfileTests(unittest.TestCase):
         }
         rxs={
             0:[QEMU.udp_frame(host_mac,guest_mac,host_ip,guest_ip,0x4601,9201,9200,b"peer-udp")],
-            2:[tcp(False,0x4602,2000,1001,18)],
+            2:[tcp(False,0x4602,2000,1001,18,mss=10)],
             3:[tcp(False,0x4603,2001,1011,24,b"peer-tcp")],
             5:[tcp(False,0x4604,3000,0,2,ports=(9400,9401)),tcp(False,0x4605,3001,66537,24,b"passive",ports=(9400,9401))]
         }
+        self.assertEqual(rxs[2][0][54:58],bytes.fromhex("0204000a"))
         host,guest=socket.socketpair()
         with host,guest:
             host.settimeout(1)

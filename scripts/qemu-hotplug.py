@@ -423,14 +423,14 @@ def expect_guest_udp_reply(connection):
     print("UDP host verified guest reply: OK even_data=8 checksum=1", flush=True)
 
 
-def tcp_frame(from_guest, ip_id, sequence, acknowledgement, flags, data=b"", corrupt=False, ports=(9100,9101)):
+def tcp_frame(from_guest, ip_id, sequence, acknowledgement, flags, data=b"", corrupt=False, ports=(9100,9101), mss=512):
     """Фиксированная пара для закрытой socketpair; независимый checksum Python."""
     guest, host = bytes.fromhex("525400123456"), bytes.fromhex("020000000002")
     guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
     sender_mac, destination_mac = (guest, host) if from_guest else (host, guest)
     sender_ip, destination_ip = (guest_ip, host_ip) if from_guest else (host_ip, guest_ip)
     sport, dport = ports if from_guest else ports[::-1]
-    options = bytes.fromhex("02040200") if not from_guest and flags & 2 else b""
+    options = struct.pack("!BBH",2,4,mss) if not from_guest and flags & 2 else b""
     message = struct.pack("!HHIIBBHHH", sport, dport, sequence, acknowledgement, 0x60 if options else 0x50, flags, 512, 0, 0) + options + data
     pseudo = sender_ip + destination_ip + struct.pack("!BBH", 0, 6, len(message))
     message = message[:16] + struct.pack("!H", internet_checksum(pseudo + message)) + message[18:]
@@ -501,14 +501,14 @@ def exchange_socket_stage(connection, stage):
     guest_ip, host_ip = bytes([192,0,2,1]), bytes([192,0,2,2])
     def tx(ip_id, seq, ack, flags, data=b"",ports=(9300,9301)):
         expect_net_frame(connection,tcp_frame(True,ip_id,seq,ack,flags,data,ports=ports),SOCKET_MARKERS[stage])
-    def rx(ip_id, seq, ack, flags, data=b"",ports=(9300,9301)):
-        send_net_frame(connection,tcp_frame(False,ip_id,seq,ack,flags,data,ports=ports))
+    def rx(ip_id, seq, ack, flags, data=b"",ports=(9300,9301),mss=512):
+        send_net_frame(connection,tcp_frame(False,ip_id,seq,ack,flags,data,ports=ports,mss=mss))
     if stage==0:
         expect_net_frame(connection,udp_frame(guest,host,guest_ip,host_ip,0x2601,9200,9201,b"socket-udp"),"socket UDP")
         send_net_frame(connection,udp_frame(host,guest,host_ip,guest_ip,0x4601,9201,9200,b"peer-udp"))
     elif stage==2:
         tx(0x2602,1000,0,2)
-        rx(0x4602,2000,1001,18)
+        rx(0x4602,2000,1001,18,mss=10)
     elif stage==3:
         tx(0x2603,1001,2001,16)
         tx(0x2604,1001,2001,24,b"socket-tcp")

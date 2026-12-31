@@ -99,6 +99,7 @@ pub struct Client {
     state: State,
     last_ms: u64,
     deadline_ms: u64,
+    request_sent_ms: Option<u64>,
     offer: Option<Offer>,
     lease: Option<Lease>,
 }
@@ -111,6 +112,7 @@ impl Client {
             state: State::Initial,
             last_ms: now_ms,
             deadline_ms: now_ms,
+            request_sent_ms: None,
             offer: None,
             lease: None,
         }
@@ -132,6 +134,7 @@ impl Client {
         ) && now_ms >= self.deadline_ms
         {
             self.state = State::Failed;
+            self.request_sent_ms = None;
             self.offer = None;
             return Err(Error::Expired);
         }
@@ -239,6 +242,7 @@ impl Client {
         }
         let deadline = now_ms.checked_add(TIMEOUT_MS).ok_or(Error::Time)?;
         self.send(interface, scratch, self.offer, identification)?;
+        self.request_sent_ms = Some(now_ms);
         self.state = State::Requesting;
         self.deadline_ms = deadline;
         Ok(())
@@ -291,6 +295,7 @@ impl Client {
                 return Err(Error::Address);
             }
             self.offer = None;
+            self.request_sent_ms = None;
             self.state = State::Failed;
             return Ok(Event::Rejected);
         }
@@ -303,15 +308,24 @@ impl Client {
         {
             return Err(Error::Address);
         }
-        let expires_at_ms = now_ms
+        // RFC 2131 §4.4.1: original successful DHCPREQUEST send, not ACK receive.
+        let expires_at_ms = self
+            .request_sent_ms
+            .ok_or(Error::State)?
             .checked_add(u64::from(configuration.lease_seconds) * 1000)
             .ok_or(Error::Time)?;
+        self.request_sent_ms = None;
+        self.offer = None;
+        if now_ms >= expires_at_ms {
+            self.state = State::Expired;
+            self.deadline_ms = expires_at_ms;
+            return Err(Error::Expired);
+        }
         let lease = Lease {
             configuration,
             expires_at_ms,
         };
         self.lease = Some(lease);
-        self.offer = None;
         self.deadline_ms = expires_at_ms;
         self.state = State::Bound;
         Ok(Event::Bound(lease))
@@ -581,11 +595,50 @@ mod tests {
             Event::Bound(l) => l,
             _ => panic!(),
         };
-        assert_eq!(lease.expires_at_ms, 60003);
-        assert_eq!(c.lease(60002), Ok(Some(lease)));
-        assert_eq!(c.lease(60003), Err(Error::Expired));
-        assert_eq!(c.lease(60003), Ok(None));
-        assert_eq!(c.receive(&reply(5), 60004), Err(Error::State));
+        assert_eq!(lease.expires_at_ms, 60002);
+        assert_eq!(c.lease(60001), Ok(Some(lease)));
+        assert_eq!(c.lease(60002), Err(Error::Expired));
+        assert_eq!(c.lease(60002), Ok(None));
+        assert_eq!(c.receive(&reply(5), 60003), Err(Error::State));
+    }
+    #[test]
+    fn delayed_ack_lease_clock_starts_at_successful_request() {
+        let mut c = selecting();
+        let mut scratch = Scratch::new();
+        c.receive(&reply(2), 1).unwrap();
+        assert_eq!(
+            c.request(&mut interface(true), 2, 2, &mut scratch),
+            Err(Error::Network(NetworkError::WouldBlock))
+        );
+        c.request(&mut interface(false), 100, 2, &mut scratch)
+            .unwrap();
+        // Another request is not allowed in this bounded bootstrap, so it
+        // cannot move the timestamp of the successfully transmitted request.
+        assert_eq!(
+            c.request(&mut interface(false), 200, 3, &mut scratch),
+            Err(Error::State)
+        );
+        let Event::Bound(lease) = c.receive(&reply(5), 3999).unwrap() else {
+            panic!()
+        };
+        assert_eq!(lease.expires_at_ms, 60100);
+        assert_eq!(c.lease(60099), Ok(Some(lease)));
+        assert_eq!(c.lease(60100), Err(Error::Expired));
+        assert_eq!(c.lease(60100), Ok(None));
+        assert_eq!(c.receive(&reply(5), 60101), Err(Error::State));
+    }
+    #[test]
+    fn delayed_short_ack_already_expired_is_never_exposed() {
+        let mut c = requesting();
+        let mut m = payload(5);
+        m[257..261].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(
+            c.receive(&frame(&m, SERVER, SERVER_MAC, 67), 1002),
+            Err(Error::Expired)
+        );
+        assert_eq!(c.state(), State::Expired);
+        assert_eq!(c.lease(1002), Ok(None));
+        assert_eq!(c.receive(&reply(5), 1003), Err(Error::State));
     }
     #[test]
     fn transport_backpressure_does_not_commit_phase() {

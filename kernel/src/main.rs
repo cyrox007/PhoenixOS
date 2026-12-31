@@ -923,12 +923,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let seg = tcp_rx!();
     assert_eq!(
         tcp_conn.receive(seg, 9, tcp_tx!()),
-        Ok(tcp::Event::PeerClosed(&[]))
+        Ok(tcp::Event::PeerClosed(b"fin-tail"))
     );
     assert_eq!(tcp_conn.state(), tcp::State::TimeWait);
+    assert_eq!(tcp_conn.receive_next(), 218);
     serial::line(&mut out, "INFO", format_args!("virtio tcp time wait: OK"));
+    // Host deliberately repeats the same payload FIN as if the final ACK
+    // was lost. ACK only, no second PeerClosed/Data event.
     let seg = tcp_rx!();
     assert_eq!(tcp_conn.receive(seg, 10, tcp_tx!()), Ok(tcp::Event::Ack));
+    assert_eq!(tcp_conn.receive_next(), 218);
+    assert_eq!(tcp_conn.tick(60009, tcp_tx!()), Ok(tcp::Event::Ignored));
     assert_eq!(tcp_conn.tick(60010, tcp_tx!()), Ok(tcp::Event::Closed));
     assert_eq!(tcp_conn.state(), tcp::State::Closed);
     serial::line(
@@ -3263,26 +3268,26 @@ fn dhcp_virtual_probe(
         panic!("DHCP ACK");
     };
     assert_eq!(lease.configuration, configuration);
-    assert_eq!(lease.expires_at_ms, 60_008);
-    assert_eq!(client.lease(60_007), Ok(Some(lease)));
-    assert_eq!(client.lease(60_008), Err(Error::Expired));
-    assert_eq!(client.lease(60_008), Ok(None));
+    assert_eq!(lease.expires_at_ms, 60_004);
+    assert_eq!(client.lease(60_003), Ok(Some(lease)));
+    assert_eq!(client.lease(60_004), Err(Error::Expired));
+    assert_eq!(client.lease(60_004), Ok(None));
     assert_eq!(client.state(), State::Expired);
-    let mut next = Client::new(mac, NonZeroU32::new(0x10203041).unwrap(), 60_008);
-    next.discover(&mut interface, 60_008, 0x2703, &mut scratch)
+    let mut next = Client::new(mac, NonZeroU32::new(0x10203041).unwrap(), 60_004);
+    next.discover(&mut interface, 60_004, 0x2703, &mut scratch)
         .expect("DHCP second DISCOVER");
     serial::line(
         out,
         "INFO",
         format_args!("dhcp lease expired fresh discover: OK"),
     );
-    assert_eq!(next.advance(60_008 + TIMEOUT_MS), Err(Error::Expired));
+    assert_eq!(next.advance(60_004 + TIMEOUT_MS), Err(Error::Expired));
     let len = wait_frame(&mut interface, input);
     assert_eq!(
-        next.receive(&input[..len], 60_008 + TIMEOUT_MS),
+        next.receive(&input[..len], 60_004 + TIMEOUT_MS),
         Err(Error::State)
     );
-    assert_eq!(next.lease(60_008 + TIMEOUT_MS), Ok(None));
+    assert_eq!(next.lease(60_004 + TIMEOUT_MS), Ok(None));
     assert_eq!(next.state(), State::Failed);
     serial::line(
         out,

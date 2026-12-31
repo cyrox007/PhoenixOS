@@ -197,6 +197,7 @@ pub enum Error<E> {
     State,
     Busy,
     Window,
+    Length,
     Clock,
     Expired,
     Output(E),
@@ -342,7 +343,10 @@ impl Connection {
         if !matches!(self.state, State::Established | State::CloseWait) {
             return Err(Error::State);
         }
-        if data.is_empty() || data.len() > usize::from(self.peer_window.min(self.peer_mss)) {
+        if data.len() > WINDOW || data.len() > usize::from(self.peer_mss) {
+            return Err(Error::Length);
+        }
+        if data.is_empty() || data.len() > usize::from(self.peer_window) {
             return Err(Error::Window);
         }
         let mut n = *self;
@@ -514,10 +518,12 @@ impl Connection {
             }
             State::Closed | State::Reset => return Ok(Event::Ignored),
             State::TimeWait => {
-                // Только повтор FIN уже завершённого peer; не открывать соединение заново.
-                if s.flags == (FIN | ACK)
-                    && s.data.is_empty()
-                    && s.sequence.wrapping_add(1) == n.rcv_nxt
+                // Повтор сегмента, завершившего peer stream, может содержать
+                // уже принятые данные перед FIN. ACK охватывает весь sequence
+                // span (data + FIN), не доставляя payload повторно.
+                if (s.flags == (FIN | ACK) || s.flags == (FIN | ACK | PSH))
+                    && s.sequence_len() <= WINDOW as u32
+                    && s.sequence.wrapping_add(s.sequence_len()) == n.rcv_nxt
                     && s.acknowledgement == n.snd_nxt
                 {
                     n.ack(transmit)?;
@@ -949,7 +955,7 @@ mod tests {
         let mut c = Connection::listen(port(9000), port(9001), 100, 0);
         c.connect(0, expect(100, 0, SYN, &[])).unwrap();
         c.receive(s, 1, expect(101, 201, ACK, &[])).unwrap();
-        assert_eq!(c.send(b"12345", 2, no_tx), Err(Error::Window));
+        assert_eq!(c.send(b"12345", 2, no_tx), Err(Error::Length));
         c.send(b"1234", 2, expect(101, 201, ACK | PSH, b"1234"))
             .unwrap();
         assert_eq!(c.abort(3, |_| Err(7)), Err(Error::Output(7)));
@@ -1067,6 +1073,58 @@ mod tests {
         assert_eq!(c.tick(60008, no_tx), Ok(Event::Closed));
         assert_eq!(c.state(), State::Closed);
     }
+    #[test]
+    fn time_wait_reacknowledges_original_payload_fin_without_redelivery() {
+        let mut c = active();
+        c.close(2, expect(101, 201, FIN | ACK, &[])).unwrap();
+        let fin = peer(201, 102, FIN | ACK | PSH, b"tail");
+        assert_eq!(
+            c.receive(fin, 3, expect(102, 206, ACK, &[])),
+            Ok(Event::PeerClosed(b"tail"))
+        );
+        assert_eq!(c.state(), State::TimeWait);
+        assert_eq!(c.expires, 60003);
+        // The peer did not receive our final ACK: an identical retransmission
+        // must be acknowledged, even when FIN carries payload.
+        assert_eq!(c.receive(fin, 4, |_| Err(7_u8)), Err(Error::Output(7)));
+        assert_eq!(c.expires, 60003);
+        assert_eq!(c.receive_next(), 206);
+        assert_eq!(
+            c.receive(peer(202, 102, FIN | ACK | PSH, b"tail"), 5, no_tx),
+            Ok(Event::Ignored)
+        );
+        assert_eq!(c.expires, 60003);
+        assert_eq!(
+            c.receive(fin, 6, expect(102, 206, ACK, &[])),
+            Ok(Event::Ack)
+        );
+        assert_eq!(c.receive_next(), 206);
+        assert_eq!(c.expires, 60006);
+        assert_eq!(c.tick(60005, no_tx), Ok(Event::Ignored));
+        assert_eq!(c.tick(60006, no_tx), Ok(Event::Closed));
+    }
+
+    #[test]
+    fn time_wait_payload_fin_sequence_span_wraps() {
+        let mut c = Connection::listen(port(9000), port(9001), 100, 0);
+        c.connect(0, expect(100, 0, SYN, &[])).unwrap();
+        c.receive(
+            peer(u32::MAX - 2, 101, SYN | ACK, &[]),
+            1,
+            expect(101, u32::MAX - 1, ACK, &[]),
+        )
+        .unwrap();
+        c.close(2, expect(101, u32::MAX - 1, FIN | ACK, &[]))
+            .unwrap();
+        let fin = peer(u32::MAX - 1, 102, FIN | ACK, b"xy");
+        assert_eq!(
+            c.receive(fin, 3, expect(102, 1, ACK, &[])),
+            Ok(Event::PeerClosed(b"xy"))
+        );
+        assert_eq!(c.receive(fin, 4, expect(102, 1, ACK, &[])), Ok(Event::Ack));
+        assert_eq!(c.receive_next(), 1);
+    }
+
     #[test]
     fn passive_close_and_reset_validation() {
         let mut c = active();

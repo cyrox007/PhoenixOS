@@ -3,7 +3,7 @@ on:
   push:
     branches: [develop]
   pull_request:
-    branches: [develop, feat/virtio-net-qemu-0-4, feat/ethernet-arp-0-4, feat/ipv4-icmpv4-0-4, feat/udp-datagrams-0-4, feat/tcp-bounded-0-4, feat/socket-abi-0-4, feat/dhcpv4-0-4, feat/dns-a-0-4]
+    branches: [develop]
 
 permissions:
   contents: read

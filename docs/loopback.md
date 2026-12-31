@@ -86,11 +86,13 @@ embedded UEFI kernel SHA256
 постоянный kernel_main stack exact #371 60 184 B (0xe000+0xb18);
 guard 256 KiB и NVMe неизменны. Все прежние 8 образов byte-exact.
 
-Минимальный software-only socket loopback критерий принят: **8/11 в
-stacked-кандидате #372**, не слито; нет raw/IP packet loopback adapter,
+Минимальный software-only socket loopback исторически проверен: **7/11 в
+develop, #372 R01 кандидат на 8/11 после свежей CI и слияния**, не слито; нет raw/IP packet loopback adapter,
 POSIX, самостоятельного сетевого сервиса или физической сети.
 Physical DMA 15/17 неизменны.
 
-Stacked base feat/dns-a-0-4, временные additive pull_request triggers;
-после слияния предков retarget на develop, убрать временные условия и
-повторить обязательный CI.
+R01: guarded unlink с ранними возвратами; сохранены exact reciprocal
+generation, retained RX, отсутствие физического TX. На develop `e9f506ac`
+внешние RX UDP/TCP исключают loopback до обработки; принятые pinned MAC,
+MSS Length и deferred tick сохранены. Временные triggers удалены;
+новая обязательная CI ожидается.

@@ -272,6 +272,15 @@ fn socket_probe(cap: u64, foreign: u64) -> u64 {
         }
     }
     need!(ready, 65);
+    // Peer SYN-ACK advertises MSS=10. A permanent 11-byte write must
+    // fail twice without TX, rather than leave userspace retrying EAGAIN.
+    for _ in 0..2 {
+        need!(
+            matches!(rt::socket_send(tcp, b"socket-tcp!"), Err(e)
+                if e.status() == BAD && rt::errno_from_status(e.status()) == rt::ERRNO_EINVAL),
+            93
+        );
+    }
     let mut sent = false;
     for _ in 0..250_000 {
         match rt::socket_send(tcp, b"socket-tcp") {

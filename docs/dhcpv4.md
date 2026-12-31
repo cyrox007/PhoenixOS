@@ -1,6 +1,6 @@
 # Ограниченный DHCPv4 bootstrap (0.4)
 
-Поверх принятого закрытого виртуального Ethernet-контура #369 (develop `415c714a`). Пункт TASKS «DHCPv4 и DNS»
+Поверх принятого закрытого виртуального Ethernet-контура #369 и guard #379 (develop `99b483c3`). Пункт TASKS «DHCPv4 и DNS»
 единый: данный срез не увеличивает 6/11 до проверки DNS. Не изменяет реальную
 сетевую конфигурацию, адреса, маршруты, резолвер или физический адаптер.
 
@@ -75,4 +75,4 @@ be90747f13eaa533df190655b561e67904ffc44e8866f8d96b847235b33f282b).
 triggers для базы feat/socket-abi-0-4: после слияния предков retarget на develop,
 удалить временные stacked base triggers и повторно пройти обязательные CI.
 
-**Review R01 (кандидат на актуальном develop):** две регрессии воспроизвели продление аренды на задержку ACK и выдачу уже истёкшей короткой аренды. Успешная отправка REQUEST в t=4, ACK в t=8; обновлённый KVM сценарий требует expiry t=60004, до t=60003 аренда доступна, после — нет. T1/T2 и renewal по-прежнему вне среза. Повторная hosted KVM приёмка ожидается.
+**Review R01:** две регрессии воспроизвели продление аренды на задержку ACK и выдачу уже истёкшей короткой аренды. Успешная отправка REQUEST в t=4, ACK в t=8; обновлённый KVM сценарий требует expiry t=60004, до t=60003 аренда доступна, после — нет. T1/T2 и renewal по-прежнему вне среза. Повторная hosted KVM приёмка на exact code HEAD `bdc1c97e385251fd2444ff59e5788a2614d83566`, tree `4137008afc9d55efb085a84c39e20a28d208f312`: [CI/KVM №52942032700](https://github.com/cyrox007/PhoenixOS/actions/runs/52942032700/job/163910369320), [IOMMU №52942032701](https://github.com/cyrox007/PhoenixOS/actions/runs/52942032701), [IVRS №52942032697](https://github.com/cyrox007/PhoenixOS/actions/runs/52942032697) — 3/3 SUCCESS. Сырой журнал подтверждает реальные 9 стадий DORA, fail-fast expiry t60004, fresh Discover, поздний OFFER/timeout и quiet gate; 40TX/47RX, 8 DMA pages. Прежние CPL3/TCP13/NVMe/GPU/USB/user mode, 3 read-only diagnostics complete/authorized=false сохранены. Rust598/598, оба delayed ACK tests pass. Независимое ревью R01 APPROVE без P0–P2, P3 — актуализация статуса. Новая CI объединённой ревизии с #379 ожидается.

@@ -269,8 +269,20 @@ def validate_modern_qemu_profile(arguments):
     if any(not any(device.startswith(name) for device in devices) for name in required_devices):
         raise ValueError("Требуются NVMe и xHCI")
 
+    # This validator covers the one explicit bootstrap command above, not
+    # arbitrary QEMU configurations. A NIC with no netdev property is still
+    # an extra adapter; only models emitted by this profile are permitted.
+    allowed_models = {
+        "isa-debug-exit", "virtio-gpu-pci", "edu", "virtio-net-pci",
+        "qemu-xhci", "usb-kbd", "usb-mouse", "nvme",
+    }
+    models = [device.split(",", 1)[0] for device in devices]
+    if any(model not in allowed_models for model in models):
+        raise ValueError("Устройство вне явного современного профиля QEMU")
     expected_net = "virtio-net-pci,id=phoenix-net-device,netdev=phoenix-net,disable-legacy=on,mac=52:54:00:12:34:56"
-    if devices.count(expected_net) != 1 or len([device for device in devices if "netdev=" in device]) != 1:
+    if (devices.count(expected_net) != 1
+            or models.count("virtio-net-pci") != 1
+            or len([device for device in devices if "netdev=" in device]) != 1):
         raise ValueError("VirtIO-net: требуется единственное современное виртуальное устройство")
 
     if not any("id=phoenix-boot" in drive and "if=none" in drive for drive in drives):

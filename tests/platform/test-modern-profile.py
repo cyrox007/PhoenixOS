@@ -100,6 +100,28 @@ class ModernProfileTests(unittest.TestCase):
         args[index] = args[index].replace("disable-legacy=on", "disable-legacy=off")
         self.check_rejected(args)
 
+    def test_extra_nic_without_backend_is_rejected(self):
+        for device in (
+            "virtio-net-pci,id=extra",
+            "virtio-net-pci,id=extra,netdev=phoenix-net",
+            "e1000,id=extra",
+            "rtl8139,id=extra",
+            '{"driver":"e1000","id":"extra"}',
+        ):
+            with self.subTest(device=device):
+                self.check_rejected(self.arguments + ["-device", device])
+
+    def test_canonical_profile_accepts_dynamic_paths_fd_and_fault_log(self):
+        from unittest.mock import patch
+        with patch.dict("os.environ", {"PHOENIXOS_QEMU_FAULT_LOG": "custom-fault.log"}):
+            command = QEMU.build_qemu_command(
+                "custom.efi.img", "firmware.fd", "vars.fd", "data.img", "private.sock", net_fd=17,
+            )
+        QEMU.validate_modern_qemu_profile(command)
+        self.assertIn("socket,id=phoenix-net,fd=17", command)
+        self.assertIn("custom-fault.log", command)
+        self.assertEqual(command.count("-nodefaults"), 1)
+
     def test_host_exchange_checks_bytes_and_returns_exact_reply(self):
         guest_mac = bytes.fromhex("525400123456")
         host_mac = bytes.fromhex("020000000002")

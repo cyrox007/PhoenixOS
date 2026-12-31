@@ -1,5 +1,9 @@
 # Состояние PhoenixOS
 
+## Сводная изолированная сетевая приёмка 0.4 в QEMU
+
+Единая виртуальная регрессия 0.4 подтверждена на точном финальном #373 `627903a88b7b93127f155083b9343f292470a004`: [CI/KVM №52868916284](https://github.com/cyrox007/PhoenixOS/actions/runs/52868916284/job/163669091234), IOMMU №52868916336, IVRS №52868916280. Закрытая UNIX socketpair, 10 raw frames и вся накопленная цепочка ARP/ICMP/UDP/TCP/CPL3/loopback/консоль/DHCP/DNS, 44TX/60RX, 8 DMA pages возвращены; весь прежний boot и 3 пассивных диагностики успешны. **10/11 только в составной ветке приёмки**, без изменения кода; develop не слит, physical Ethernet не принят, DMA ASUS 15/17. [Матрица и ограничения](docs/network-qemu-acceptance.md).
+
 ## Native сокеты: шестой критерий 0.4 подтверждён в ограниченном виртуальном профиле
 
 Stacked PR #373 от #372 7beb3a7f: локальная phxsh настройка software loopback net status / net loopback on|off, register-only 0x148, отдельный config object READ/READ|WRITE. [CI/KVM №52868280304](https://github.com/cyrox007/PhoenixOS/actions/runs/52868280304/job/163666948619) на d4c840f4: actual CPL3 status (link unknown), отказ socket/READ-only capability/invalid command, busy preserves RX, off блокирует actual socket, on восстанавливает self datagram, cleanup/zero TX independent gate. 44TX/60RX/8 DMA pages, прежние loopback/DHCP/DNS и весь boot/3 read-only diagnostic; IOMMU52868280298, IVRS52868280300 успешны; локально 609 Rust/17 host/full UEFI, embedded kernel_main stack 60 184B exact baseline. **9/11 в stacked #373**, минимальная local software loopback configuration, не широкая IP/route/DNS конфигурация/remote shell. Develop и physical DMA 15/17 неизменны. [Контракт](docs/network-console.md).

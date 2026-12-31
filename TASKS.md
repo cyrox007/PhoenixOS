@@ -6,7 +6,7 @@
 
 ## Текущий этап
 
-**0.3 «Устройства и драйверы» — основные программные критерии 43/43, аудит 6/6 испытан на QEMU.** Следующая очередь разработки — **0.4 «Базовая сеть» (9/11 в проверенной stacked-ветке #373; локальная настройка software loopback, не слито)**. Проведена только пассивная физическая диагностика ASUS; полная аппаратная приёмка DMA — 15/17.
+**0.3 «Устройства и драйверы» — основные программные критерии 43/43, аудит 6/6 испытан на QEMU.** Следующая очередь разработки — **0.4 «Базовая сеть» (10/11 для составного программного и изолированного виртуального профиля #374; физический Ethernet не принят, не слито)**. Проведена только пассивная физическая диагностика ASUS; полная аппаратная приёмка DMA — 15/17.
 
 Завершено перед текущей очередью:
 
@@ -252,7 +252,7 @@
 
 ## Следующая очередь — 0.4 «Базовая сеть»
 
-Сетевые критерии **начаты**, программная и виртуальная приёмка **9/11 в stacked-ветке #373** ([CI №52868280304](https://github.com/cyrox007/PhoenixOS/actions/runs/52868280304)). До слияния #364–#373 в develop этот прирост не считается слитым:
+Сетевые критерии **начаты**, **10/11 для составного программного и виртуального профиля** после документирования итоговой приёмки исходников #373 ([CI №52868916284](https://github.com/cyrox007/PhoenixOS/actions/runs/52868916284)). До слияния #364–#373 и итоговой stacked-ветки в develop этот прирост не считается слитым; аппаратный критерий открыт:
 
 - [x] общий интерфейс сетевого адаптера — независимый `phoenix-network`, неблокирующие операции передачи и приёма, контроль размеров кадров и буферов, модульные проверки; подробности: `docs/network-interface.md`;
 - [x] драйвер VirtIO-net для QEMU — десять действительных двусторонних кадров через штатный `NetworkInterface` и изолированную пару сокетов; подтверждены короткий RX-буфер, оборачивание кольца, завершение TX, сброс и возврат 8 страниц DMA. [CI №52841506311](https://github.com/cyrox007/PhoenixOS/actions/runs/52841506311), также проверены IOMMU №52841506150 и IVRS №52841506144; физических испытаний не было;
@@ -264,7 +264,7 @@
 - [x] DHCPv4 и DNS — минимальный локальный виртуальный профиль: bounded DHCPv4 bootstrap DORA (#370) и один DNS A/IN lookup (#371) через штатные ARP/UDP. [CI/KVM №52863665955](https://github.com/cyrox007/PhoenixOS/actions/runs/52863665955/job/163651296588) подтвердил 9 DHCP stages/11 DNS stages, строгие transaction/source/question/owner/options/compression, отказ invalid answers, lease expiry/timeout/NXDOMAIN/late reply, два compressed A с TTL, 44TX/58RX всего и безопасный возврат 8 DMA pages; прежние CPL3/NVMe/GPU/USB/user/diagnostics сохранены. Без настройки интерфейсов/renewal/DNS cache/внешней сети/физических испытаний. [DHCP](docs/dhcpv4.md), [DNS](docs/dns.md);
 - [x] обратный интерфейс — минимальный software-only route 127.0.0.1 в native socket ABI (#372), UDP self/reciprocal ports и local stream one-shot accept, capability/owner/generation, bounded 512 B, backpressure/short read/partial/cleanup/reset. [CI/KVM №52866119113](https://github.com/cyrox007/PhoenixOS/actions/runs/52866119113/job/163659686078): три дополнительных настоящих последовательных CPL3 context, self UDP/stream и actual cross-owner send/receive (pre-provisioned counterpart), независимый quiet gate zero TX, 44TX/59RX total (дополнительный RX gate), возврат 8 DMA pages и прежний полный boot. Не raw/IP loopback adapter/POSIX/IPv6/scheduler, физических испытаний не было. [Контракт](docs/loopback.md);
 - [x] консольная настройка сети — ограниченная локальная конфигурация software route 127.0.0.1 через штатный phxsh net status / net loopback on|off (#373), отдельная device capability READ/READ|WRITE, register-only 0x148, без force close. [CI/KVM №52868280304](https://github.com/cyrox007/PhoenixOS/actions/runs/52868280304/job/163666948619) подтвердил настоящее чтение/изменение из CPL3 shell, отказ socket/READ-only capability и busy/invalid command, сохранение RX, off блокирует loopback, on восстанавливает фактическую self delivery; independent host quiet zero TX, 44TX/60RX и 8 DMA pages, прежний полный boot. Не общая IP/route/DNS конфигурация, не remote shell. [Контракт](docs/network-console.md);
-- [ ] сетевые проверки в QEMU.
+- [x] сетевые проверки в QEMU — единая изолированная регрессия реализованного профиля 0.4 на #373: [CI/KVM №52868916284](https://github.com/cyrox007/PhoenixOS/actions/runs/52868916284/job/163669091234), 44TX/60RX, возврат 8 DMA pages, 10 raw frames, ARP/ICMP/UDP/TCP, native CPL3 sockets, loopback/config zero TX, DHCP/DNS и полный прежний boot/3 read-only diagnostics. [Матрица приёмки и ограничения](docs/network-qemu-acceptance.md). Независимые IOMMU/IVRS зелёные; физический Ethernet не проверен.
 
 ## Правило выполнения
 

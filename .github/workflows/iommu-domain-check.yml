@@ -1,7 +1,7 @@
 name: Проверка изолированного домена IOMMU
 on:
   pull_request:
-    branches: [develop, feat/virtio-net-qemu-0-4]
+    branches: [develop]
   push:
     branches: [develop]
 

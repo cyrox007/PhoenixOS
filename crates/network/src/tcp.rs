@@ -197,6 +197,7 @@ pub enum Error<E> {
     State,
     Busy,
     Window,
+    Length,
     Clock,
     Expired,
     Output(E),
@@ -342,7 +343,10 @@ impl Connection {
         if !matches!(self.state, State::Established | State::CloseWait) {
             return Err(Error::State);
         }
-        if data.is_empty() || data.len() > usize::from(self.peer_window.min(self.peer_mss)) {
+        if data.len() > WINDOW || data.len() > usize::from(self.peer_mss) {
+            return Err(Error::Length);
+        }
+        if data.is_empty() || data.len() > usize::from(self.peer_window) {
             return Err(Error::Window);
         }
         let mut n = *self;
@@ -951,7 +955,7 @@ mod tests {
         let mut c = Connection::listen(port(9000), port(9001), 100, 0);
         c.connect(0, expect(100, 0, SYN, &[])).unwrap();
         c.receive(s, 1, expect(101, 201, ACK, &[])).unwrap();
-        assert_eq!(c.send(b"12345", 2, no_tx), Err(Error::Window));
+        assert_eq!(c.send(b"12345", 2, no_tx), Err(Error::Length));
         c.send(b"1234", 2, expect(101, 201, ACK | PSH, b"1234"))
             .unwrap();
         assert_eq!(c.abort(3, |_| Err(7)), Err(Error::Output(7)));

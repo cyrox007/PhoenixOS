@@ -152,6 +152,35 @@ impl<const CAPACITY: usize> ProcessAddressSpace<CAPACITY> {
         self.page_table.translate_user_addr(address)
     }
 
+    /// Проверка полного user range для syscall: loader write_user_bytes
+    /// намеренно обходит protection, поэтому не вызывается без этой проверки.
+    pub fn validate_user_access(&mut self, start: u64, length: u64, write: bool) -> bool {
+        let Ok(buffer) = phoenix_vm::UserBuffer::for_array(start, length, 1, 1) else {
+            return false;
+        };
+        let Some(end) = buffer.start().checked_add(length) else {
+            return false;
+        };
+        let mut address = buffer.start();
+        while address < end {
+            let Some(region) = self.model.find(address) else {
+                return false;
+            };
+            if !region.permissions.user_accessible()
+                || !region.permissions.readable()
+                || (write && !region.permissions.writable())
+                || self.translate_addr(VirtAddr::new(address)).is_none()
+            {
+                return false;
+            }
+            let Some(next) = (address | (PAGE_SIZE - 1)).checked_add(1) else {
+                return false;
+            };
+            address = next.min(end);
+        }
+        true
+    }
+
     pub fn write_user_bytes(
         &mut self,
         address: VirtAddr,

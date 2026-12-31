@@ -34,6 +34,8 @@ pub const ERRNO_EIO: i32 = 5;
 pub const ERRNO_EAGAIN: i32 = 11;
 pub const ERRNO_EACCES: i32 = 13;
 pub const ERRNO_EINVAL: i32 = 22;
+pub const ERRNO_ENFILE: i32 = 23;
+pub const ERRNO_ECONNRESET: i32 = 104;
 pub const ERRNO_ENOSYS: i32 = 38;
 
 pub const fn errno_from_status(status: u64) -> i32 {
@@ -43,6 +45,12 @@ pub const fn errno_from_status(status: u64) -> i32 {
         value if value == SYSCALL_STATUS_BAD_ARGUMENTS as u64 => ERRNO_EINVAL,
         value if value == SYSCALL_STATUS_OPERATION_NOT_READY as u64 => ERRNO_EAGAIN,
         value if value == SYSCALL_STATUS_ACCESS_DENIED as u64 => ERRNO_EACCES,
+        value if value == phoenix_syscall_abi::SYSCALL_STATUS_RESOURCE_EXHAUSTED as u64 => {
+            ERRNO_ENFILE
+        }
+        value if value == phoenix_syscall_abi::SYSCALL_STATUS_CONNECTION_RESET as u64 => {
+            ERRNO_ECONNRESET
+        }
         _ => ERRNO_EIO,
     }
 }
@@ -216,6 +224,134 @@ pub fn console_write(buffer: &[u8]) -> Result<usize, SyscallError> {
         buffer_length: buffer.len() as u64,
     }))?;
     usize::try_from(value).map_err(|_| SyscallError { status: u64::MAX })
+}
+
+pub use phoenix_syscall_abi::{PackedSocketDescriptor, SOCKET_DATAGRAM, SOCKET_STREAM};
+use phoenix_syscall_abi::{
+    SYSCALL_SOCKET_ACCEPT, SYSCALL_SOCKET_CLOSE, SYSCALL_SOCKET_CONNECT, SYSCALL_SOCKET_LISTEN,
+    SYSCALL_SOCKET_RECV, SYSCALL_SOCKET_SEND,
+};
+
+pub fn socket_create(
+    capability: PackedCapabilityHandle,
+    kind: u64,
+) -> Result<PackedSocketDescriptor, SyscallError> {
+    PackedSocketDescriptor::from_raw(invoke(SyscallRequest::socket_create(capability, kind))?)
+        .ok_or(SyscallError { status: u64::MAX })
+}
+pub fn socket_bind(h: PackedSocketDescriptor, port: u16) -> Result<(), SyscallError> {
+    invoke(SyscallRequest::socket_bind(h, port)).map(|_| ())
+}
+pub fn socket_connect(
+    h: PackedSocketDescriptor,
+    ip: [u8; 4],
+    port: u16,
+) -> Result<(), SyscallError> {
+    invoke(SyscallRequest::socket_peer(
+        SYSCALL_SOCKET_CONNECT,
+        h,
+        ip,
+        port,
+    ))
+    .map(|_| ())
+}
+pub fn socket_listen(
+    h: PackedSocketDescriptor,
+    ip: [u8; 4],
+    port: u16,
+) -> Result<(), SyscallError> {
+    invoke(SyscallRequest::socket_peer(
+        SYSCALL_SOCKET_LISTEN,
+        h,
+        ip,
+        port,
+    ))
+    .map(|_| ())
+}
+pub fn socket_accept(h: PackedSocketDescriptor) -> Result<PackedSocketDescriptor, SyscallError> {
+    PackedSocketDescriptor::from_raw(invoke(SyscallRequest::socket_handle(
+        SYSCALL_SOCKET_ACCEPT,
+        h,
+    ))?)
+    .ok_or(SyscallError { status: u64::MAX })
+}
+pub fn socket_send(h: PackedSocketDescriptor, data: &[u8]) -> Result<usize, SyscallError> {
+    usize::try_from(invoke(SyscallRequest::socket_io(
+        SYSCALL_SOCKET_SEND,
+        h,
+        data.as_ptr() as u64,
+        data.len() as u64,
+    ))?)
+    .map_err(|_| SyscallError { status: u64::MAX })
+}
+pub fn socket_recv(h: PackedSocketDescriptor, data: &mut [u8]) -> Result<usize, SyscallError> {
+    usize::try_from(invoke(SyscallRequest::socket_io(
+        SYSCALL_SOCKET_RECV,
+        h,
+        data.as_mut_ptr() as u64,
+        data.len() as u64,
+    ))?)
+    .map_err(|_| SyscallError { status: u64::MAX })
+}
+pub fn socket_close(h: PackedSocketDescriptor) -> Result<(), SyscallError> {
+    invoke(SyscallRequest::socket_handle(SYSCALL_SOCKET_CLOSE, h)).map(|_| ())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn phoenix_socket_create(capability: u64, kind: u64) -> RuntimeCallResult {
+    invoke_raw(SyscallRequest::socket_create(
+        PackedCapabilityHandle::from_raw(capability),
+        kind,
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn phoenix_socket_bind(handle: u64, port: u64) -> RuntimeCallResult {
+    invoke_raw(SyscallRequest::new(
+        phoenix_syscall_abi::SYSCALL_SOCKET_BIND,
+        [handle, port, 0, 0, 0, 0],
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn phoenix_socket_connect(handle: u64, ip: u64, port: u64) -> RuntimeCallResult {
+    invoke_raw(SyscallRequest::new(
+        SYSCALL_SOCKET_CONNECT,
+        [handle, ip, port, 0, 0, 0],
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn phoenix_socket_listen(handle: u64, ip: u64, port: u64) -> RuntimeCallResult {
+    invoke_raw(SyscallRequest::new(
+        SYSCALL_SOCKET_LISTEN,
+        [handle, ip, port, 0, 0, 0],
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn phoenix_socket_accept(handle: u64) -> RuntimeCallResult {
+    invoke_raw(SyscallRequest::new(
+        SYSCALL_SOCKET_ACCEPT,
+        [handle, 0, 0, 0, 0, 0],
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn phoenix_socket_send(handle: u64, data: *const u8, len: u64) -> RuntimeCallResult {
+    invoke_raw(SyscallRequest::new(
+        SYSCALL_SOCKET_SEND,
+        [handle, data as u64, len, 0, 0, 0],
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn phoenix_socket_recv(handle: u64, data: *mut u8, len: u64) -> RuntimeCallResult {
+    invoke_raw(SyscallRequest::new(
+        SYSCALL_SOCKET_RECV,
+        [handle, data as u64, len, 0, 0, 0],
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn phoenix_socket_close(handle: u64) -> RuntimeCallResult {
+    invoke_raw(SyscallRequest::new(
+        SYSCALL_SOCKET_CLOSE,
+        [handle, 0, 0, 0, 0, 0],
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -448,6 +584,21 @@ mod tests {
         info.argument_count + info.environment_count
     }
 
+    #[test]
+    fn socket_new_statuses_map_without_aliasing_eagain() {
+        assert_eq!(
+            errno_from_status(phoenix_syscall_abi::SYSCALL_STATUS_RESOURCE_EXHAUSTED as u64),
+            ERRNO_ENFILE
+        );
+        assert_eq!(
+            errno_from_status(phoenix_syscall_abi::SYSCALL_STATUS_CONNECTION_RESET as u64),
+            ERRNO_ECONNRESET
+        );
+        assert_eq!(
+            errno_from_status(phoenix_syscall_abi::SYSCALL_STATUS_TRANSPORT_ERROR as u64),
+            ERRNO_EIO
+        );
+    }
     #[test]
     fn syscall_status_maps_to_basic_errno_values() {
         assert_eq!(errno_from_status(0), 0);

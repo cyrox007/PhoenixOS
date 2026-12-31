@@ -263,6 +263,48 @@ class ModernProfileTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 QEMU.exchange_tcp_stage(host, len(QEMU.TCP_STAGES)-1)
 
+    def test_host_socket_cpl3_transcript(self):
+        guest_mac = bytes.fromhex("525400123456")
+        host_mac = bytes.fromhex("020000000002")
+        guest_ip, host_ip = bytes([192,0,2,1]), bytes([192,0,2,2])
+        self.assertEqual(QEMU.socket_gate()[:14],guest_mac+host_mac+bytes.fromhex("88b5"))
+        self.assertEqual(len(QEMU.socket_gate()),60)
+        self.assertEqual(QEMU.socket_end_gate()[14:24],b"socket-end")
+        self.assertEqual(len(QEMU.socket_end_gate()),60)
+        def tcp(to_host, ipid, seq, ack, flags, data=b"", ports=(9300,9301), mss=512):
+            return QEMU.tcp_frame(to_host,ipid,seq,ack,flags,data,ports=ports,mss=mss)
+        txs={
+            0:[QEMU.udp_frame(guest_mac,host_mac,guest_ip,host_ip,0x2601,9200,9201,b"socket-udp")],
+            2:[tcp(True,0x2602,1000,0,2)],
+            3:[tcp(True,0x2603,1001,2001,16),tcp(True,0x2604,1001,2001,24,b"socket-tcp")],
+            4:[tcp(True,0x2605,1011,2009,16),tcp(True,0x2606,1011,2009,20)],
+            5:[tcp(True,0x2607,66536,3001,18,ports=(9400,9401))],
+            6:[tcp(True,0x2608,66537,3008,16,ports=(9400,9401)),tcp(True,0x2609,66537,3008,24,b"accepted",ports=(9400,9401)),tcp(True,0x260a,66545,3008,20,ports=(9400,9401))]
+        }
+        rxs={
+            0:[QEMU.udp_frame(host_mac,guest_mac,host_ip,guest_ip,0x4601,9201,9200,b"peer-udp")],
+            2:[tcp(False,0x4602,2000,1001,18,mss=10)],
+            3:[tcp(False,0x4603,2001,1011,24,b"peer-tcp")],
+            5:[tcp(False,0x4604,3000,0,2,ports=(9400,9401)),tcp(False,0x4605,3001,66537,24,b"passive",ports=(9400,9401))]
+        }
+        self.assertEqual(rxs[2][0][54:58],bytes.fromhex("0204000a"))
+        host,guest=socket.socketpair()
+        with host,guest:
+            host.settimeout(1)
+            guest.settimeout(1)
+            for stage in range(len(QEMU.SOCKET_MARKERS)):
+                for frame in txs.get(stage,[]):QEMU.send_net_frame(guest,frame)
+                QEMU.exchange_socket_stage(host,stage)
+                for frame in rxs.get(stage,[]):QEMU.expect_net_frame(guest,frame,"fixture socket RX")
+            self.assertEqual(sum(map(len,txs.values())),10)
+            self.assertEqual(sum(map(len,rxs.values())),5)
+            QEMU.send_net_frame(guest,txs[0][0])
+            with self.assertRaisesRegex(RuntimeError,"неожиданный TX.*prefix="):QEMU.exchange_socket_stage(host,8)
+        host,guest=socket.socketpair()
+        with host:
+            guest.close()
+            with self.assertRaisesRegex(RuntimeError,"EOF до разрешения"):QEMU.exchange_socket_stage(host,8)
+
     def test_pflash_required_for_both_firmware_regions(self):
         missing = list(self.arguments)
         index = next(

@@ -206,6 +206,41 @@ class ModernProfileTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 QEMU.expect_guest_udp_reply(host)
 
+    def test_host_tcp_exact_handshake_data_close_and_negative_frames(self):
+        request = QEMU.tcp_frame(True, 0x2501, 100, 0, 2)
+        self.assertEqual(len(request), 60)
+        self.assertEqual(request[14:24], bytes.fromhex("45000028250140004006"))
+        self.assertEqual(QEMU.internet_checksum(request[14:34]), 0)
+        self.assertEqual(QEMU.internet_checksum(bytes([192,0,2,1,192,0,2,2])+bytes.fromhex("00060014")+request[34:54]), 0)
+        self.assertEqual(request[54:], bytes(6))
+        first_fin=QEMU.TCP_STAGES[7][2]
+        repeated_fin=QEMU.TCP_STAGES[8][2]
+        self.assertEqual(first_fin[1:],(209,111,25,b"fin-tail",False))
+        self.assertEqual(repeated_fin[1:],first_fin[1:])
+        self.assertEqual(QEMU.TCP_STAGES[8][1][0][1:],(111,218,16,b""))
+        self.assertEqual(QEMU.TCP_STAGES[9][1][0][1:],(111,218,16,b""))
+        host, guest = socket.socketpair()
+        with host, guest:
+            host.settimeout(1)
+            guest.settimeout(1)
+            tx=rx=0
+            for index, (_, outgoing, incoming) in enumerate(QEMU.TCP_STAGES):
+                for fields in outgoing:
+                    QEMU.send_net_frame(guest, QEMU.tcp_frame(True, *fields))
+                    tx += 1
+                QEMU.exchange_tcp_stage(host, index)
+                if incoming is not None:
+                    expected = QEMU.tcp_frame(False, *incoming)
+                    QEMU.expect_net_frame(guest, expected, "fixture RX")
+                    segment_len = int.from_bytes(expected[16:18],"big") - 20
+                    checksum = QEMU.internet_checksum(bytes([192,0,2,2,192,0,2,1])+struct.pack("!BBH",0,6,segment_len)+expected[34:34+segment_len])
+                    self.assertEqual(checksum == 0, not incoming[5])
+                    rx += 1
+            self.assertEqual((tx, rx), (11,12))
+            QEMU.send_net_frame(guest, request)
+            with self.assertRaises(RuntimeError):
+                QEMU.exchange_tcp_stage(host, len(QEMU.TCP_STAGES)-1)
+
     def test_pflash_required_for_both_firmware_regions(self):
         missing = list(self.arguments)
         index = next(

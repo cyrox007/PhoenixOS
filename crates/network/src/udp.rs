@@ -18,18 +18,6 @@ pub enum UdpError {
     BufferTooSmall { required: usize },
 }
 
-// Псевдозаголовок имеет чётную длину, поэтому можно сложить две
-// неперекрывающиеся суммы без дополнительного буфера.
-fn checksum(source: Ipv4Address, destination: Ipv4Address, bytes: &[u8]) -> u16 {
-    let mut pseudo = [0; 12];
-    pseudo[..4].copy_from_slice(&source.octets());
-    pseudo[4..8].copy_from_slice(&destination.octets());
-    pseudo[9] = PROTOCOL_UDP;
-    pseudo[10..12].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
-    let sum = u32::from(!ipv4::checksum(&pseudo)) + u32::from(!ipv4::checksum(bytes));
-    !(((sum & 0xffff) + (sum >> 16)) as u16)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Datagram<'a> {
     /// Ноль допустим в IPv4 UDP, когда исходный порт не задан.
@@ -59,7 +47,9 @@ impl<'a> Datagram<'a> {
             .ok_or(UdpError::InvalidDestinationPort)?;
         // IPv4 UDP допускает отсутствие checksum (wire value zero). Исходящие
         // пакеты всегда содержат checksum; вычисленный ноль кодируется 0xffff.
-        if bytes[6..8] != [0, 0] && checksum(source, destination, bytes) != 0 {
+        if bytes[6..8] != [0, 0]
+            && ipv4::transport_checksum(source, destination, PROTOCOL_UDP, bytes) != 0
+        {
             return Err(UdpError::Checksum);
         }
         Ok(Self {
@@ -87,7 +77,7 @@ impl<'a> Datagram<'a> {
         output[4..6].copy_from_slice(&(length as u16).to_be_bytes());
         output[6..8].fill(0);
         output[8..length].copy_from_slice(self.data);
-        let sum = checksum(source, destination, &output[..length]);
+        let sum = ipv4::transport_checksum(source, destination, PROTOCOL_UDP, &output[..length]);
         output[6..8].copy_from_slice(&(if sum == 0 { 0xffff } else { sum }).to_be_bytes());
         Ok(length)
     }

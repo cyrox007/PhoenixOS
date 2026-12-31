@@ -1,5 +1,9 @@
 # Состояние PhoenixOS
 
+## UDP и TCP: пятый критерий 0.4 подтверждён для базового виртуального профиля
+
+Stacked PR #368 от #367 ce12b80f реализовал один явно заданный локальный TCP endpoint с no_std codec, общим с UDP псевдозаголовком, MSS/options, active/passive handshake, stop-and-wait 512 B, sequence/ACK/partial ACK/wrap, FIN/half-close/TIME_WAIT/RST и ограниченным повтором. [CI/KVM №52852339062](https://github.com/cyrox007/PhoenixOS/actions/runs/52852339062/job/163612852598) на 0f70292f подтвердил 13 этапов, данные 9/8 B, отсутствие повторной доставки и реакции на неверные checksum/sequence/ACK/RST, корректные закрытие/reset, прежние raw/ARP/ICMP/UDP; 27 TX/31 RX, возврат 8 DMA-страниц. IOMMU №52852338994 и IVRS №52852339077 успешны, локально 576/576 Rust и полный UEFI. **5/11 только в stacked-ветке #368**, не слито в develop. Это базовый локальный профиль, не универсальный TCP: нет socket ABI, multi-session registry, congestion control, reassembly, внешней сети; аппаратный DMA 15/17. [Контракт](docs/tcp.md).
+
 ## UDP: подтверждён первый срез общего критерия UDP и TCP
 В stacked PR #367 от #366 f83dfebe реализован ограниченный локальный UDP codec/endpoint, точный checksum с IPv4-псевдозаголовком, демультиплексирование порта, reuse ARP и NetworkInterface. [CI/KVM №52849814868](https://github.com/cyrox007/PhoenixOS/actions/runs/52849814868/job/163604335493) на e2bc21e6 подтвердил два двусторонних UDP обмена, отказ плохого checksum и чужого порта, прежние raw/ARP/ICMP, 16 TX/19 RX и возврат 8 DMA-страниц. IOMMU №52849814835 и IVRS №52849814885 успешны; локально Rust 565/565, полный UEFI. **4/11 в stacked-ветке без изменения: TCP ещё не принят**, develop не менялся, физический DMA 15/17. [Контракт](docs/udp.md).
 

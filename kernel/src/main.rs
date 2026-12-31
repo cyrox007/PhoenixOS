@@ -791,6 +791,186 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         format_args!("virtio udp reply queued: OK bytes=8"),
     );
 
+    // TCP: только явно заданная пара на существующей закрытой UNIX socketpair.
+    use phoenix_network::tcp;
+    let tcp_endpoint = tcp::Endpoint::new(
+        local_ip,
+        local_mac,
+        udp_port(9100),
+        peer_ip,
+        peer_mac,
+        udp_port(9101),
+    )
+    .expect("TCP binding");
+    let mut tcp_scratch = tcp::Scratch::new();
+    let mut tcp_id = 0x2501_u16;
+    fn tcp_transmit<D: phoenix_network::NetworkDevice>(
+        endpoint: &tcp::Endpoint,
+        interface: &mut phoenix_network::NetworkInterface<D>,
+        arp: &mut phoenix_network::arp::Resolver<2>,
+        segment: tcp::Segment<'_>,
+        id: &mut u16,
+        scratch: &mut tcp::Scratch,
+    ) -> Result<(), tcp::EndpointError> {
+        for _ in 0..120_000_000_u32 {
+            match endpoint.send(interface, arp, segment, *id, 6, scratch) {
+                Ok(()) => {
+                    *id = id.wrapping_add(1);
+                    return Ok(());
+                }
+                Err(tcp::EndpointError::Network(phoenix_network::NetworkError::WouldBlock)) => {
+                    core::hint::spin_loop()
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(tcp::EndpointError::Network(
+            phoenix_network::NetworkError::WouldBlock,
+        ))
+    }
+    macro_rules! tcp_tx {
+        () => {
+            |seg| {
+                tcp_transmit(
+                    &tcp_endpoint,
+                    &mut interface,
+                    &mut arp,
+                    seg,
+                    &mut tcp_id,
+                    &mut tcp_scratch,
+                )
+            }
+        };
+    }
+    macro_rules! tcp_rx {
+        () => {{
+            let n = wait_icmp_frame(&mut interface, &mut icmp_frame);
+            tcp_endpoint
+                .receive(&icmp_frame[..n])
+                .expect("TCP parse")
+                .expect("TCP binding")
+        }};
+    }
+    let mut tcp_conn = tcp::Connection::listen(udp_port(9100), udp_port(9101), 100, 0);
+    tcp_conn.connect(0, tcp_tx!()).expect("TCP SYN");
+    serial::line(&mut out, "INFO", format_args!("virtio tcp syn ready: OK"));
+    let seg = tcp_rx!();
+    assert_eq!(
+        tcp_conn.receive(seg, 1, tcp_tx!()),
+        Ok(tcp::Event::Connected)
+    );
+    tcp_conn.send(b"guest-tcp", 2, tcp_tx!()).expect("TCP data");
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio tcp established data queued: OK bytes=9"),
+    );
+    let seg = tcp_rx!();
+    assert_eq!(
+        tcp_conn.receive(seg, 3, tcp_tx!()),
+        Ok(tcp::Event::Data(&b"host-tcp"[..]))
+    );
+    assert!(!tcp_conn.has_pending());
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio tcp data received: OK bytes=8"),
+    );
+    let seg = tcp_rx!();
+    assert_eq!(tcp_conn.receive(seg, 4, tcp_tx!()), Ok(tcp::Event::Ack));
+    assert_eq!(tcp_conn.receive_next(), 209);
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio tcp duplicate ack: OK"),
+    );
+    let n = wait_icmp_frame(&mut interface, &mut icmp_frame);
+    assert_eq!(
+        tcp_endpoint.receive(&icmp_frame[..n]),
+        Err(tcp::EndpointError::Tcp(tcp::CodecError::Checksum))
+    );
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio tcp checksum rejected: OK"),
+    );
+    let seg = tcp_rx!();
+    assert_eq!(tcp_conn.receive(seg, 5, tcp_tx!()), Ok(tcp::Event::Ack));
+    assert_eq!(tcp_conn.receive_next(), 209);
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio tcp gap rejected: OK"),
+    );
+    let seg = tcp_rx!();
+    assert_eq!(tcp_conn.receive(seg, 6, tcp_tx!()), Ok(tcp::Event::Ack));
+    assert_eq!(tcp_conn.receive_next(), 209);
+    assert_eq!(tcp_conn.send_next(), 110);
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio tcp future ack rejected: OK"),
+    );
+    let seg = tcp_rx!();
+    assert_eq!(tcp_conn.receive(seg, 7, tcp_tx!()), Ok(tcp::Event::Ignored));
+    assert_eq!(tcp_conn.state(), tcp::State::Established);
+    tcp_conn.close(8, tcp_tx!()).expect("TCP FIN");
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio tcp foreign reset rejected fin queued: OK"),
+    );
+    let seg = tcp_rx!();
+    assert_eq!(
+        tcp_conn.receive(seg, 9, tcp_tx!()),
+        Ok(tcp::Event::PeerClosed(b"fin-tail"))
+    );
+    assert_eq!(tcp_conn.state(), tcp::State::TimeWait);
+    assert_eq!(tcp_conn.receive_next(), 218);
+    serial::line(&mut out, "INFO", format_args!("virtio tcp time wait: OK"));
+    // Host deliberately repeats the same payload FIN as if the final ACK
+    // was lost. ACK only, no second PeerClosed/Data event.
+    let seg = tcp_rx!();
+    assert_eq!(tcp_conn.receive(seg, 10, tcp_tx!()), Ok(tcp::Event::Ack));
+    assert_eq!(tcp_conn.receive_next(), 218);
+    assert_eq!(tcp_conn.tick(60009, tcp_tx!()), Ok(tcp::Event::Ignored));
+    assert_eq!(tcp_conn.tick(60010, tcp_tx!()), Ok(tcp::Event::Closed));
+    assert_eq!(tcp_conn.state(), tcp::State::Closed);
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio tcp duplicate fin ack closed: OK"),
+    );
+    let mut tcp_passive = tcp::Connection::listen(udp_port(9100), udp_port(9101), 500, 60010);
+    let seg = tcp_rx!();
+    assert_eq!(
+        tcp_passive.receive(seg, 60011, tcp_tx!()),
+        Ok(tcp::Event::Ack)
+    );
+    assert_eq!(tcp_passive.state(), tcp::State::SynReceived);
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio tcp passive synack ready: OK"),
+    );
+    let seg = tcp_rx!();
+    assert_eq!(
+        tcp_passive.receive(seg, 60012, tcp_tx!()),
+        Ok(tcp::Event::Connected)
+    );
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio tcp passive established: OK"),
+    );
+    let seg = tcp_rx!();
+    assert_eq!(
+        tcp_passive.receive(seg, 60013, tcp_tx!()),
+        Ok(tcp::Event::Reset)
+    );
+    assert_eq!(tcp_passive.state(), tcp::State::Reset);
+    serial::line(&mut out, "INFO", format_args!("virtio tcp peer reset: OK"));
+
     let mut active_net = interface.into_device();
     let mut completed = false;
     for _ in 0..120_000_000_u32 {
@@ -812,7 +992,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         "INFO",
         format_args!(
-            "virtio net shutdown: OK pages={returned} tx=16 rx=19 wrap=1 arp=2 icmp=2 udp=2 invalid_rx=2 wrong_port=1"
+            "virtio net shutdown: OK pages={returned} tx=27 rx=31 wrap=1 arp=2 icmp=2 udp=2 tcp=2 invalid_rx=3 wrong_port=1"
         ),
     );
 

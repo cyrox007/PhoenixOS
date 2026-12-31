@@ -423,6 +423,59 @@ def expect_guest_udp_reply(connection):
     print("UDP host verified guest reply: OK even_data=8 checksum=1", flush=True)
 
 
+def tcp_frame(from_guest, ip_id, sequence, acknowledgement, flags, data=b"", corrupt=False):
+    """Фиксированная пара для закрытой socketpair; независимый checksum Python."""
+    guest, host = bytes.fromhex("525400123456"), bytes.fromhex("020000000002")
+    guest_ip, host_ip = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 2])
+    sender_mac, destination_mac = (guest, host) if from_guest else (host, guest)
+    sender_ip, destination_ip = (guest_ip, host_ip) if from_guest else (host_ip, guest_ip)
+    sport, dport = (9100, 9101) if from_guest else (9101, 9100)
+    options = bytes.fromhex("02040200") if not from_guest and flags & 2 else b""
+    message = struct.pack("!HHIIBBHHH", sport, dport, sequence, acknowledgement, 0x60 if options else 0x50, flags, 512, 0, 0) + options + data
+    pseudo = sender_ip + destination_ip + struct.pack("!BBH", 0, 6, len(message))
+    message = message[:16] + struct.pack("!H", internet_checksum(pseudo + message)) + message[18:]
+    if corrupt:
+        message = message[:16] + bytes([message[16] ^ 1]) + message[17:]
+    header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(message), ip_id, 0x4000, 64, 6, 0, sender_ip, destination_ip)
+    header = header[:10] + struct.pack("!H", internet_checksum(header)) + header[12:]
+    return (destination_mac + sender_mac + b"\x08\x00" + header + message).ljust(60, b"\x00")
+
+
+# Каждый отделённый этап проверяет точные TX, затем передаёт ровно один RX.
+# Отрицательные пакеты имеют отдельные sequence/data; лишний ответ нарушит
+# следующий точный matcher. За последним RST отдельно проверяем отсутствие TX.
+TCP_STAGES = [
+    ("virtio tcp syn ready: OK", [(0x2501, 100, 0, 2, b"")], (0x4501, 200, 101, 18, b"", False)),
+    ("virtio tcp established data queued: OK", [(0x2502, 101, 201, 16, b""), (0x2503, 101, 201, 24, b"guest-tcp")], (0x4502, 201, 110, 24, b"host-tcp", False)),
+    ("virtio tcp data received: OK", [(0x2504, 110, 209, 16, b"")], (0x4503, 201, 110, 24, b"host-tcp", False)),
+    ("virtio tcp duplicate ack: OK", [(0x2505, 110, 209, 16, b"")], (0x4504, 209, 110, 24, b"bad", True)),
+    ("virtio tcp checksum rejected: OK", [], (0x4505, 210, 110, 24, b"gap", False)),
+    ("virtio tcp gap rejected: OK", [(0x2506, 110, 209, 16, b"")], (0x4506, 209, 111, 24, b"badack", False)),
+    ("virtio tcp future ack rejected: OK", [(0x2507, 110, 209, 16, b"")], (0x4507, 210, 0, 4, b"", False)),
+    ("virtio tcp foreign reset rejected fin queued: OK", [(0x2508, 110, 209, 17, b"")], (0x4508, 209, 111, 25, b"fin-tail", False)),
+    # Verify but intentionally disregard the first final ACK on the peer side;
+    # repeat the original TCP sequence, flags and payload (new IPv4 ID only).
+    ("virtio tcp time wait: OK", [(0x2509, 111, 218, 16, b"")], (0x4509, 209, 111, 25, b"fin-tail", False)),
+    ("virtio tcp duplicate fin ack closed: OK", [(0x250a, 111, 218, 16, b"")], (0x450a, 300, 0, 2, b"", False)),
+    ("virtio tcp passive synack ready: OK", [(0x250b, 500, 301, 18, b"")], (0x450b, 301, 501, 16, b"", False)),
+    ("virtio tcp passive established: OK", [], (0x450c, 301, 0, 4, b"", False)),
+    ("virtio tcp peer reset: OK", [], None),
+]
+
+
+def exchange_tcp_stage(connection, stage):
+    marker, outgoing, incoming = TCP_STAGES[stage]
+    for fields in outgoing:
+        expect_net_frame(connection, tcp_frame(True, *fields), marker)
+    if incoming is not None:
+        send_net_frame(connection, tcp_frame(False, *incoming))
+    else:
+        import select
+        if select.select([connection], [], [], 0.1)[0]:
+            raise RuntimeError("TCP: неожиданный ответ после RST")
+    print(f"TCP host stage: OK stage={stage + 1} tx={len(outgoing)} rx={int(incoming is not None)}", flush=True)
+
+
 def main():
     if len(sys.argv) != 5:
         raise SystemExit("Применение: qemu-hotplug.py <образ> <OVMF_CODE> <OVMF_VARS> <журнал>")
@@ -453,6 +506,7 @@ def main():
         arp_stage = 0
         icmp_stage = 0
         udp_stage = 0
+        tcp_stage = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -550,6 +604,11 @@ def main():
                             raise RuntimeError("UDP: преждевременный ответ")
                         expect_guest_udp_reply(net_host)
                         udp_stage = 5
+                    if "virtio tcp " in line:
+                        if udp_stage != 5 or tcp_stage >= len(TCP_STAGES) or TCP_STAGES[tcp_stage][0] not in line:
+                            raise RuntimeError("TCP: повтор или нарушение порядка этапов")
+                        exchange_tcp_stage(net_host, tcp_stage)
+                        tcp_stage += 1
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -677,8 +736,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5:
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP и UDP обмена")
+            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES):
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP и TCP обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

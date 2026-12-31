@@ -295,6 +295,13 @@
   диагностики. [Контракт](docs/slaac.md). Не DHCPv6/MLD, не реальные
   interface/route/DNS изменения и не полноценный SLAAC. Develop не слит.
 
+- [ ] DHCPv6: первый ограниченный IA_NA transaction candidate
+  (Solicit/Advertise/Request/Reply), mandatory UDPv6 checksum,
+  строгий peer/DUID/IAID/XID/options, timeout/expiry;
+  [контракт](docs/dhcpv6-candidate.md). Полная hosted KVM-приёмка
+  ещё требуется. Не usable address: DAD/Decline не выполнены, полное
+  DHCPv6 остаётся открытым.
+
 Эта очередь не закрывает физический Ethernet этапа 0.4 и физический DMA.
 
 ## Правило выполнения

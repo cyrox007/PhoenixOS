@@ -945,6 +945,96 @@ def exchange_slaac_stage(connection,stage):
     send_net_frame(connection,rx[stage])
     print(f"SLAAC host stage: OK stage={stage+1} tx={int(stage in tx)} rx=1 quiet={quiet}",flush=True)
 
+DHCPV6_MARKERS=[
+    "dhcpv6 solicit sent: OK",
+    "dhcpv6 wrong xid rejected: OK",
+    "dhcpv6 zero checksum rejected: OK",
+    "dhcpv6 checksum rejected: OK",
+    "dhcpv6 ports rejected: OK",
+    "dhcpv6 mac rejected: OK",
+    "dhcpv6 ip rejected: OK",
+    "dhcpv6 client duid rejected: OK",
+    "dhcpv6 server duid rejected: OK",
+    "dhcpv6 iaid rejected: OK",
+    "dhcpv6 options rejected: OK",
+    "dhcpv6 address rejected: OK",
+    "dhcpv6 advertise accepted and request sent: OK",
+    "dhcpv6 reply address rejected: OK",
+    "dhcpv6 lifetime rejected: OK",
+    "dhcpv6 request timeout: OK",
+    "dhcpv6 late reply rejected and new solicit sent: OK",
+    "dhcpv6 stale advertise rejected: OK",
+    "dhcpv6 retry advertise accepted and request sent: OK",
+    "dhcpv6 unassigned candidate expiry: OK",
+]
+DHCPV6_SERVERS=bytes.fromhex("ff020000000000000000000000010002")
+DHCPV6_CDU=bytes.fromhex("00030001")+SLAAC_GUEST
+DHCPV6_SDU=bytes.fromhex("00030001")+SLAAC_ROUTER
+DHCPV6_IAID=0x12345678
+DHCPV6_ADDR=bytes.fromhex("20010db8000000030000000000000003")
+
+def dhcpv6_option(kind,body):
+    return struct.pack("!HH",kind,len(body))+body
+
+def dhcpv6_frame(ty,xid,mode="valid"):
+    to_server=ty in (1,3)
+    source,dest=(SLAAC_LINK,DHCPV6_SERVERS) if to_server else (SLAAC_ROUTER_IP,SLAAC_LINK)
+    smac,dmac=(SLAAC_GUEST,bytes.fromhex("333300010002")) if to_server else (SLAAC_ROUTER,SLAAC_GUEST)
+    if mode=="mac":smac=bytes.fromhex("020000000003")
+    if mode=="ip":source=SLAAC_ROUTER_IP[:-1]+bytes([3])
+    cdu=DHCPV6_CDU if mode!="client" else DHCPV6_CDU[:-1]+bytes([0x55])
+    sdu=DHCPV6_SDU if mode!="server" else DHCPV6_SDU[:-1]+bytes([0x55])
+    msg=bytes([ty])+xid+dhcpv6_option(1,cdu)
+    if ty!=1:msg+=dhcpv6_option(2,sdu)
+    if to_server:msg+=dhcpv6_option(8,bytes(2))
+    iaid=DHCPV6_IAID if mode!="iaid" else DHCPV6_IAID+1
+    ia=struct.pack("!III",iaid,0 if to_server else 20,0 if to_server else 40)
+    if ty!=1:
+        address=DHCPV6_ADDR
+        if mode=="address":address=SLAAC_LINK
+        if mode=="reply-address":address=DHCPV6_ADDR[:-1]+bytes([4])
+        preferred,valid=(0,0) if to_server else (50,60)
+        if mode=="lifetime":preferred=61
+        ia+=dhcpv6_option(5,address+struct.pack("!II",preferred,valid))
+    if mode=="options":
+        msg+=struct.pack("!HH",3,len(ia)+1)+ia
+    else:msg+=dhcpv6_option(3,ia)
+    sport,dport=(546,547) if to_server else (547,546)
+    if mode=="port":sport=548
+    udp=bytearray(struct.pack("!HHHH",sport,dport,8+len(msg),0)+msg)
+    c=internet_checksum(source+dest+struct.pack("!I3xB",len(udp),17)+udp)
+    if c==0:c=0xffff
+    if mode=="zero":c=0
+    if mode=="checksum":c^=1
+    udp[6:8]=struct.pack("!H",c)
+    return dmac+smac+bytes.fromhex("86dd")+struct.pack("!IHBB",6<<28,len(udp),17,1 if to_server else 64)+source+dest+udp
+
+def dhcpv6_gate(token):
+    return (SLAAC_GUEST+SLAAC_ROUTER+bytes.fromhex("88b5")+token).ljust(60,bytes(1))
+
+def dhcpv6_frames():
+    xid1,xid2,xid3,xid4=bytes([1,2,3]),bytes([4,5,6]),bytes([7,8,9]),bytes([10,11,12])
+    tx={0:dhcpv6_frame(1,xid1),12:dhcpv6_frame(3,xid2),16:dhcpv6_frame(1,xid3),18:dhcpv6_frame(3,xid4)}
+    rx={0:dhcpv6_frame(2,xid3),
+        **{i+1:dhcpv6_frame(2,xid1,mode) for i,mode in enumerate(
+            ("zero","checksum","port","mac","ip","client","server","iaid","options","address","valid"))},
+        12:dhcpv6_frame(7,xid2,"reply-address"),13:dhcpv6_frame(7,xid2,"lifetime"),
+        14:dhcpv6_gate(b"dhcp6-timeout"),15:dhcpv6_frame(7,xid2),16:dhcpv6_frame(2,xid1),
+        17:dhcpv6_frame(2,xid3),18:dhcpv6_frame(7,xid4),19:dhcpv6_gate(b"dhcp6-end")}
+    return tx,rx
+
+def exchange_dhcpv6_stage(connection,stage):
+    tx,rx=dhcpv6_frames()
+    if stage in tx:expect_net_frame(connection,tx[stage],DHCPV6_MARKERS[stage])
+    import select
+    quiet=4.05 if stage==14 else 0.1
+    if select.select([connection],[],[],quiet)[0]:
+        sample=connection.recv(4,socket.MSG_PEEK)
+        if not sample:raise RuntimeError("DHCPv6: EOF до разрешения gate")
+        raise RuntimeError(f"DHCPv6: неожиданный TX prefix={sample.hex()}")
+    send_net_frame(connection,rx[stage])
+    print(f"DHCPv6 host stage: OK stage={stage+1} tx={int(stage in tx)} rx=1 quiet={quiet}",flush=True)
+
 def main():
     if len(sys.argv) != 5:
         raise SystemExit("Применение: qemu-hotplug.py <образ> <OVMF_CODE> <OVMF_VARS> <журнал>")
@@ -984,6 +1074,7 @@ def main():
         ipv6_stage = 0
         ndp_stage = 0
         slaac_stage = 0
+        dhcpv6_stage = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -1130,6 +1221,11 @@ def main():
                             raise RuntimeError("SLAAC: нарушение последовательности")
                         exchange_slaac_stage(net_host,slaac_stage)
                         slaac_stage+=1
+                    if any(marker in line for marker in DHCPV6_MARKERS):
+                        if slaac_stage!=len(SLAAC_MARKERS) or dhcpv6_stage>=len(DHCPV6_MARKERS) or DHCPV6_MARKERS[dhcpv6_stage] not in line:
+                            raise RuntimeError("DHCPv6: нарушение последовательности")
+                        exchange_dhcpv6_stage(net_host,dhcpv6_stage)
+                        dhcpv6_stage+=1
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -1257,8 +1353,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
-            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or loopback_stage != 1 or netconsole_stage != 1 or dhcp_stage != len(DHCP_MARKERS) or dns_stage != len(DNS_MARKERS) or ipv6_stage != len(IPV6_MARKERS) or ndp_stage != len(ICMPV6_NDP_MARKERS) or slaac_stage != len(SLAAC_MARKERS):
-                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3, loopback, network console, DHCP, DNS, IPv6, ICMPv6/NDP и SLAAC обмена")
+            if net_count != 10 or arp_stage != 3 or icmp_stage != 4 or udp_stage != 5 or tcp_stage != len(TCP_STAGES) or socket_stage != len(SOCKET_MARKERS) or loopback_stage != 1 or netconsole_stage != 1 or dhcp_stage != len(DHCP_MARKERS) or dns_stage != len(DNS_MARKERS) or ipv6_stage != len(IPV6_MARKERS) or ndp_stage != len(ICMPV6_NDP_MARKERS) or slaac_stage != len(SLAAC_MARKERS) or dhcpv6_stage != len(DHCPV6_MARKERS):
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста, полного ARP, ICMP, UDP, TCP, socket CPL3, loopback, network console, DHCP, DNS, IPv6, ICMPv6/NDP, SLAAC и DHCPv6 обмена")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:

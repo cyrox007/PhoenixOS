@@ -998,7 +998,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         &mut out,
         "INFO",
         format_args!(
-            "virtio net shutdown: OK pages={returned} tx=57 rx=99 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 ndp=2 icmpv6=2 slaac=1 dad_conflicts=2 invalid_rx=38 wrong_port=1"
+            "virtio net shutdown: OK pages={returned} tx=61 rx=119 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 ndp=2 icmpv6=2 slaac=1 dad_conflicts=2 dhcpv6_candidate=1 invalid_rx=53 wrong_port=1"
         ),
     );
 
@@ -3903,6 +3903,174 @@ fn slaac_virtual_probe(
     assert_eq!(&input[14..23], b"slaac-end");
     assert!(input[23..60].iter().all(|b| *b == 0));
     serial::line(out, "INFO", format_args!("slaac final quiet gate: OK"));
+    let link = c
+        .link_local(62012)
+        .unwrap()
+        .expect("DAD verified link-local");
+    dhcpv6_virtual_probe(interface.into_device(), input, out, wait_frame, link)
+}
+
+#[inline(never)]
+fn dhcpv6_virtual_probe(
+    device: virtio_net::ActiveNet,
+    input: &mut [u8],
+    out: &mut serial::Com1,
+    wait_frame: fn(
+        &mut phoenix_network::NetworkInterface<virtio_net::ActiveNet>,
+        &mut [u8],
+    ) -> usize,
+    link: phoenix_network::ipv6::Address,
+) -> virtio_net::ActiveNet {
+    use phoenix_network::{
+        MacAddress, NetworkInterface,
+        dhcpv6::{Client, Duid, Error, State},
+        ipv6::Address,
+    };
+    let mut interface = NetworkInterface::new(device);
+    let server = Address::new([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]).unwrap();
+    let server_mac = MacAddress::new([2, 0, 0, 0, 0, 2]).unwrap();
+    let mac = interface.info().mac_address();
+    let mut c = Client::new(
+        link,
+        mac,
+        server,
+        server_mac,
+        Duid::ethernet(mac),
+        Duid::ethernet(server_mac),
+        0x12345678,
+        [1, 2, 3],
+        [4, 5, 6],
+        0,
+    )
+    .unwrap();
+    c.solicit(&mut interface, 0).unwrap();
+    assert_eq!(c.candidate(0).unwrap(), None);
+    serial::line(out, "INFO", format_args!("dhcpv6 solicit sent: OK"));
+    for (i, (error, marker)) in [
+        (Error::Xid, "dhcpv6 wrong xid rejected: OK"),
+        (Error::Checksum, "dhcpv6 zero checksum rejected: OK"),
+        (Error::Checksum, "dhcpv6 checksum rejected: OK"),
+        (Error::Ports, "dhcpv6 ports rejected: OK"),
+        (Error::Peer, "dhcpv6 mac rejected: OK"),
+        (Error::Peer, "dhcpv6 ip rejected: OK"),
+        (Error::Identity, "dhcpv6 client duid rejected: OK"),
+        (Error::Identity, "dhcpv6 server duid rejected: OK"),
+        (Error::Iaid, "dhcpv6 iaid rejected: OK"),
+        (Error::Options, "dhcpv6 options rejected: OK"),
+        (Error::Address, "dhcpv6 address rejected: OK"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = wait_frame(&mut interface, input);
+        assert_eq!(c.receive(&input[..n], 1 + i as u64), Err(error));
+        assert_eq!(c.state(), State::Selecting);
+        assert_eq!(c.candidate(1 + i as u64).unwrap(), None);
+        serial::line(out, "INFO", format_args!("{marker}"));
+    }
+    let n = wait_frame(&mut interface, input);
+    c.receive(&input[..n], 12).unwrap();
+    assert_eq!(c.state(), State::Offered);
+    assert_eq!(c.candidate(12).unwrap(), None);
+    c.request(&mut interface, 12).unwrap();
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dhcpv6 advertise accepted and request sent: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(c.receive(&input[..n], 13), Err(Error::Address));
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dhcpv6 reply address rejected: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(c.receive(&input[..n], 14), Err(Error::Lifetime));
+    assert_eq!(c.candidate(14).unwrap(), None);
+    serial::line(out, "INFO", format_args!("dhcpv6 lifetime rejected: OK"));
+    const GATE: [u8; 14] = [
+        0x52, 0x54, 0, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 2, 0x88, 0xb5,
+    ];
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(n, 60);
+    assert_eq!(&input[..14], &GATE);
+    assert_eq!(&input[14..27], b"dhcp6-timeout");
+    assert!(input[27..60].iter().all(|b| *b == 0));
+    assert_eq!(c.candidate(4011).unwrap(), None);
+    assert_eq!(c.advance(4012), Err(Error::Expired));
+    assert_eq!(c.state(), State::Failed);
+    serial::line(out, "INFO", format_args!("dhcpv6 request timeout: OK"));
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(c.receive(&input[..n], 4013), Err(Error::State));
+    assert_eq!(c.candidate(4013).unwrap(), None);
+    let mut c = Client::new(
+        link,
+        mac,
+        server,
+        server_mac,
+        Duid::ethernet(mac),
+        Duid::ethernet(server_mac),
+        0x12345678,
+        [7, 8, 9],
+        [10, 11, 12],
+        4013,
+    )
+    .unwrap();
+    c.solicit(&mut interface, 4013).unwrap();
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dhcpv6 late reply rejected and new solicit sent: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(c.receive(&input[..n], 4014), Err(Error::Xid));
+    assert_eq!(c.candidate(4014).unwrap(), None);
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dhcpv6 stale advertise rejected: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    c.receive(&input[..n], 4015).unwrap();
+    c.request(&mut interface, 4015).unwrap();
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dhcpv6 retry advertise accepted and request sent: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    c.receive(&input[..n], 4016).unwrap();
+    assert_eq!(c.state(), State::Candidate);
+    let candidate = c.candidate(4016).unwrap().unwrap();
+    assert_eq!(
+        candidate.address,
+        Address::new([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 3]).unwrap()
+    );
+    assert_eq!(
+        (
+            candidate.renew_at_ms,
+            candidate.rebind_at_ms,
+            candidate.preferred_until_ms,
+            candidate.valid_until_ms
+        ),
+        (24016, 44016, 54016, 64016)
+    );
+    assert_eq!(c.candidate(64015).unwrap(), Some(candidate));
+    assert_eq!(c.candidate(64016), Err(Error::Expired));
+    assert_eq!(c.state(), State::Expired);
+    assert_eq!(c.candidate(64017).unwrap(), None);
+    serial::line(
+        out,
+        "INFO",
+        format_args!("dhcpv6 unassigned candidate expiry: OK"),
+    );
+    let n = wait_frame(&mut interface, input);
+    assert_eq!(n, 60);
+    assert_eq!(&input[..14], &GATE);
+    assert_eq!(&input[14..23], b"dhcp6-end");
+    assert!(input[23..60].iter().all(|b| *b == 0));
+    serial::line(out, "INFO", format_args!("dhcpv6 final quiet gate: OK"));
     interface.into_device()
 }
 

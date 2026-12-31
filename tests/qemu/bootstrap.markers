@@ -127,7 +127,28 @@ slaac retry RA accepted and global DAD sent: OK
 slaac foreign conflict rejected: OK
 slaac preferred deprecated expired lifecycle: OK
 slaac final quiet gate: OK
-virtio net shutdown: OK pages=8 tx=57 rx=99 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 ndp=2 icmpv6=2 slaac=1 dad_conflicts=2 invalid_rx=38 wrong_port=1
+dhcpv6 solicit sent: OK
+dhcpv6 wrong xid rejected: OK
+dhcpv6 zero checksum rejected: OK
+dhcpv6 checksum rejected: OK
+dhcpv6 ports rejected: OK
+dhcpv6 mac rejected: OK
+dhcpv6 ip rejected: OK
+dhcpv6 client duid rejected: OK
+dhcpv6 server duid rejected: OK
+dhcpv6 iaid rejected: OK
+dhcpv6 options rejected: OK
+dhcpv6 address rejected: OK
+dhcpv6 advertise accepted and request sent: OK
+dhcpv6 reply address rejected: OK
+dhcpv6 lifetime rejected: OK
+dhcpv6 request timeout: OK
+dhcpv6 late reply rejected and new solicit sent: OK
+dhcpv6 stale advertise rejected: OK
+dhcpv6 retry advertise accepted and request sent: OK
+dhcpv6 unassigned candidate expiry: OK
+dhcpv6 final quiet gate: OK
+virtio net shutdown: OK pages=8 tx=61 rx=119 wrap=1 arp=3 icmp=2 udp=2 tcp=2 sockets=3 loopback=1 netcfg=1 dhcp=1 dns=1 ipv6=2 ndp=2 icmpv6=2 slaac=1 dad_conflicts=2 dhcpv6_candidate=1 invalid_rx=53 wrong_port=1
 reference edu driver: OK
 reference edu irq dma: OK
 graphics profile discovery: OK profile=virtio-gpu vendor=1af4 id=1050

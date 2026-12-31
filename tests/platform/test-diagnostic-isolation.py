@@ -22,8 +22,8 @@ class DiagnosticIsolationTests(unittest.TestCase):
         cls.runner = module
 
     def test_diagnostic_kernel_is_independent_of_working_drivers(self):
-        for forbidden in ("nvme_admin", "nvme_fs", "xhci_driver", "virtio_gpu",
-                          "phoenix-fs", "phoenix-dma", "phoenix-reference-edu"):
+        for forbidden in ("nvme_admin", "nvme_fs", "xhci_driver", "virtio_gpu", "virtio_net",
+                          "phoenix-fs", "phoenix-network", "phoenix-dma", "phoenix-reference-edu"):
             self.assertNotIn(forbidden, self.kernel)
             self.assertNotIn(forbidden, self.dependencies)
         self.assertIn("diagnostic complete: OK", self.kernel)

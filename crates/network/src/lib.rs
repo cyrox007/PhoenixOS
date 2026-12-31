@@ -6,6 +6,8 @@
 //! цикл принадлежат вызывающему коду; реализация не выделяет память.
 //! Протоколы Ethernet, ARP и IP находятся выше этого слоя.
 
+pub mod virtio_net;
+
 /// Длина заголовка Ethernet II без меток VLAN и контрольной суммы.
 pub const ETHERNET_HEADER_LEN: usize = 14;
 

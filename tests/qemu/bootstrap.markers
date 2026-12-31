@@ -5,6 +5,10 @@ acpi platform discovery: OK
 kernel AP snapshot: OK measured=12 expected=12 distinct=true cache=true cr3=true physical_dma=false
 pcie ecam enumeration: OK
 modern pci policy: OK nvme=2 xhci=1
+virtio net registry: OK modern=1 queues=2
+virtio net RX: OK seq=0 bytes=64 buffer_retry=1
+virtio net RX: OK seq=9 bytes=64 buffer_retry=1
+virtio net shutdown: OK pages=8 tx=10 rx=10 wrap=1
 reference edu driver: OK
 reference edu irq dma: OK
 graphics profile discovery: OK profile=virtio-gpu vendor=1af4 id=1050

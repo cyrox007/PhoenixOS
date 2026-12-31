@@ -11,6 +11,7 @@ import json
 import os
 import selectors
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -176,7 +177,7 @@ class Qmp:
             self.connection.close()
 
 
-def build_qemu_command(image, code, vars_path, nvme_image, path):
+def build_qemu_command(image, code, vars_path, nvme_image, path, net_fd=3):
     """Явный набор UEFI и современных виртуальных устройств."""
     command = [
         "qemu-system-x86_64",
@@ -197,6 +198,9 @@ def build_qemu_command(image, code, vars_path, nvme_image, path):
         "-vga", "std",
         "-device", "virtio-gpu-pci,id=phoenix-gpu",
         "-device", "edu,id=phoenix-edu",
+        # Только наследуемый локальный socketpair, без NAT/TAP/bridge/Internet.
+        "-netdev", f"socket,id=phoenix-net,fd={net_fd}",
+        "-device", "virtio-net-pci,id=phoenix-net-device,netdev=phoenix-net,disable-legacy=on,mac=52:54:00:12:34:56",
         "-device", "qemu-xhci,id=phoenix-xhci",
         "-device", "usb-kbd,id=phoenix-keyboard,bus=phoenix-xhci.0",
         "-device", "usb-mouse,id=phoenix-mouse,bus=phoenix-xhci.0",
@@ -221,6 +225,11 @@ def validate_modern_qemu_profile(arguments):
     комментарии в исходниках. Наследуемый PIC самого чипсета остаётся
     только маскированным и не служит для обработки прерываний.
     """
+    netdevs = [arguments[i + 1] for i, opt in enumerate(arguments[:-1]) if opt == "-netdev"]
+    if len(netdevs) != 1 or not netdevs[0].startswith("socket,id=phoenix-net,fd=") or not netdevs[0].removeprefix("socket,id=phoenix-net,fd=").isdigit():
+        raise ValueError("VirtIO-net: требуется закрытая локальная пара сокетов")
+    if any(opt in arguments for opt in ("-net", "-nic")):
+        raise ValueError("Запрещён неявный или внешний сетевой backend")
     if "-nodefaults" not in arguments:
         raise ValueError("Нужен режим QEMU без неявных старых устройств")
 
@@ -256,9 +265,13 @@ def validate_modern_qemu_profile(arguments):
     if any(name in device for device in devices for name in legacy_names):
         raise ValueError("Обнаружен устаревший контроллер в явной конфигурации")
 
-    required_devices = ("nvme", "qemu-xhci")
+    required_devices = ("nvme", "qemu-xhci", "virtio-net-pci")
     if any(not any(device.startswith(name) for device in devices) for name in required_devices):
         raise ValueError("Требуются NVMe и xHCI")
+
+    expected_net = "virtio-net-pci,id=phoenix-net-device,netdev=phoenix-net,disable-legacy=on,mac=52:54:00:12:34:56"
+    if devices.count(expected_net) != 1 or len([device for device in devices if "netdev=" in device]) != 1:
+        raise ValueError("VirtIO-net: требуется единственное современное виртуальное устройство")
 
     if not any("id=phoenix-boot" in drive and "if=none" in drive for drive in drives):
         raise ValueError("Загрузочный образ должен идти через NVMe, не через IDE")
@@ -266,6 +279,29 @@ def validate_modern_qemu_profile(arguments):
         raise ValueError("Не указан явный загрузочный NVMe-контроллер")
     if not any(device.startswith("nvme") and "drive=phoenix-nvm" in device for device in devices):
         raise ValueError("Нет отдельного NVMe для безопасного испытания PhoenixFS")
+
+
+def read_exact(connection, length):
+    data = bytearray()
+    while len(data) < length:
+        part = connection.recv(length - len(data))
+        if not part:
+            raise RuntimeError("VirtIO-net: сокет закрыт")
+        data.extend(part)
+    return bytes(data)
+
+
+def exchange_net_frame(connection, sequence):
+    guest = bytes.fromhex("525400123456")
+    host = bytes.fromhex("020000000002")
+    payload = bytes(sequence ^ i for i in range(14, 64))
+    expected = host + guest + b"\x88\xb5" + payload
+    length = struct.unpack("!I", read_exact(connection, 4))[0]
+    if length != len(expected) or read_exact(connection, length) != expected:
+        raise RuntimeError(f"VirtIO-net: несовпадение кадра TX, номер {sequence}, длина {length}")
+    reply = guest + host + b"\x88\xb5" + bytes(byte ^ 0xa5 for byte in payload)
+    connection.sendall(struct.pack("!I", len(reply)) + reply)
+    print(f"VirtIO-net host frame: OK seq={sequence} tx=64 rx=64", flush=True)
 
 
 def main():
@@ -279,7 +315,9 @@ def main():
         nvme_image = Path(directory) / "nvme-test.img"
         with nvme_image.open("wb") as disk:
             disk.truncate(16 * 1024 * 1024)
-        command = build_qemu_command(image, code, vars_path, nvme_image, path)
+        net_host, net_guest = socket.socketpair()
+        net_host.settimeout(5)
+        command = build_qemu_command(image, code, vars_path, nvme_image, path, net_guest.fileno())
         validate_modern_qemu_profile(command)
         overall = positive_timeout("PHOENIXOS_QEMU_TIMEOUT_SECONDS", 180)
         idle = positive_timeout("PHOENIXOS_QEMU_IDLE_TIMEOUT_SECONDS", 60)
@@ -289,7 +327,10 @@ def main():
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=0,
+            pass_fds=(net_guest.fileno(),),
         )
+        net_guest.close()
+        net_count = 0
         monitor = Qmp(path)
         gpu_screen_verified = False
         gpu_ready_verified = False
@@ -319,6 +360,12 @@ def main():
                     sys.stdout.flush()
                     log.write(line)
                     log.flush()
+                    if "virtio net TX ready: seq=" in line:
+                        sequence = int(line.rsplit("seq=", 1)[1].strip())
+                        if sequence != net_count or sequence >= 10:
+                            raise RuntimeError("VirtIO-net: повтор или нарушение порядка кадров")
+                        exchange_net_frame(net_host, sequence)
+                        net_count += 1
                     if "virtio gpu 2d: OK" in line and not gpu_screen_verified:
                         # GPU остаётся включённым до окончания USB-испытаний.
                         # Снимок строится самим QEMU из вторичного scanout,
@@ -446,6 +493,8 @@ def main():
                     if "xhci scheduled stopped: OK" in line:
                         scheduled_stopped = True
             result = process.wait(timeout=3)
+            if net_count != 10:
+                raise RuntimeError("VirtIO-net: нет десяти подтверждённых кадров хоста")
             if not gpu_screen_verified or not gpu_ready_verified or not gpu_complete_verified:
                 raise RuntimeError("Отсутствуют снимки двух штатных кадров VirtIO-GPU")
             if not firmware_held_verified:
@@ -485,6 +534,7 @@ def main():
                       file=sys.stderr, flush=True)
             raise
         finally:
+            net_host.close()
             monitor.close()
             if process.poll() is None:
                 process.kill()

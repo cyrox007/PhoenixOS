@@ -25,6 +25,8 @@ mod serial;
 mod thread;
 mod thread_manager;
 mod virtio_gpu;
+mod virtio_memory;
+mod virtio_net;
 mod xhci_command;
 mod xhci_driver;
 mod xhci_mmio;
@@ -389,6 +391,114 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     );
 
     let mut page_table = unsafe { ActivePageTable::from_current(physical_memory_offset) };
+    // Отдельное изолированное Ethernet-соединение с тестовым процессом QEMU.
+    // Не используется TCP/IP, NAT, внешний интерфейс или физическая сеть.
+    let network = pcie
+        .first_virtio_net
+        .expect("QEMU-профиль требует современный VirtIO-net");
+    let (launch, active_net) = virtio_net::start(
+        network,
+        &mut page_table,
+        &mut frames,
+        physical_memory_offset,
+    )
+    .expect("не удалось запустить VirtIO-net QEMU");
+    assert_eq!(launch.name, "virtio-net-qemu");
+    let mut interface = phoenix_network::NetworkInterface::new(active_net);
+    let guest_mac = interface.info().mac_address().octets();
+    let host_mac = [0x02, 0, 0, 0, 0, 2];
+    assert_eq!(guest_mac, [0x52, 0x54, 0, 0x12, 0x34, 0x56]);
+    assert_eq!(interface.info().max_frame_size(), 1514);
+    assert_eq!(
+        interface.transmit(&[0; 13]),
+        Err(phoenix_network::NetworkError::FrameTooShort)
+    );
+    assert_eq!(
+        interface.transmit(&[0; 1515]),
+        Err(phoenix_network::NetworkError::FrameTooLong)
+    );
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio net registry: OK modern=1 queues=2"),
+    );
+    // Десять обменов оборачивают восьмипозиционные кольца. При нехватке
+    // буфера RX кадр не возвращается устройству и читается без потерь.
+    for sequence in 0..10_u8 {
+        let mut frame = [0; 64];
+        frame[..6].copy_from_slice(&host_mac);
+        frame[6..12].copy_from_slice(&guest_mac);
+        frame[12..14].copy_from_slice(&[0x88, 0xb5]);
+        for (index, byte) in frame[14..].iter_mut().enumerate() {
+            *byte = sequence ^ (index as u8 + 14);
+        }
+        let mut sent = false;
+        for _ in 0..120_000_000_u32 {
+            match interface.transmit(&frame) {
+                Ok(()) => {
+                    sent = true;
+                    break;
+                }
+                Err(phoenix_network::NetworkError::WouldBlock) => core::hint::spin_loop(),
+                Err(error) => panic!("VirtIO-net TX: {error:?}"),
+            }
+        }
+        assert!(sent, "таймаут TX VirtIO-net");
+        serial::line(
+            &mut out,
+            "INFO",
+            format_args!("virtio net TX ready: seq={sequence}"),
+        );
+        let mut available = false;
+        for _ in 0..120_000_000_u32 {
+            match interface.poll_receive(&mut [0; 13]) {
+                Ok(None) => core::hint::spin_loop(),
+                Err(phoenix_network::NetworkError::BufferTooSmall { required: 64 }) => {
+                    available = true;
+                    break;
+                }
+                result => panic!("VirtIO-net RX buffer guard: {result:?}"),
+            }
+        }
+        assert!(available, "таймаут RX VirtIO-net");
+        let mut received = [0; 64];
+        assert_eq!(interface.poll_receive(&mut received), Ok(Some(64)));
+        frame[..6].copy_from_slice(&guest_mac);
+        frame[6..12].copy_from_slice(&host_mac);
+        for byte in &mut frame[14..] {
+            *byte ^= 0xa5;
+        }
+        assert_eq!(received, frame, "VirtIO-net RX не совпадает с кадром хоста");
+        assert_eq!(interface.poll_receive(&mut received), Ok(None));
+        serial::line(
+            &mut out,
+            "INFO",
+            format_args!("virtio net RX: OK seq={sequence} bytes=64 buffer_retry=1"),
+        );
+    }
+    let mut active_net = interface.into_device();
+    let mut completed = false;
+    for _ in 0..120_000_000_u32 {
+        if active_net
+            .tx_complete()
+            .expect("неверное завершение TX VirtIO-net")
+        {
+            completed = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    assert!(completed, "не получено последнее завершение TX");
+    let returned = active_net
+        .shutdown(&mut page_table, &mut frames)
+        .expect("небезопасное завершение VirtIO-net");
+    assert_eq!(returned, 8);
+    serial::line(
+        &mut out,
+        "INFO",
+        format_args!("virtio net shutdown: OK pages={returned} tx=10 rx=10 wrap=1"),
+    );
+
     let (nvme_launch, nvme_cap) = unsafe { nvme_driver::probe(nvme, &mut page_table, &mut frames) }
         .expect("NVMe не прошёл выбор драйвера и проверку аппаратных регистров");
     assert_eq!(nvme_launch.name, "nvme");
